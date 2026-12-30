@@ -1,0 +1,3 @@
+Workspace {
+    members: ["horizon", "examples/bounce", "examples/blood-nro"]
+}

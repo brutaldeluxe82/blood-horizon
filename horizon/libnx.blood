@@ -1,0 +1,177 @@
+/// Direct libnx bindings for the native Horizon target: applet loop, controller and touch
+/// input, plus newlib memory/copy helpers. GPU bindings live in deko3d.blood.
+namespace horizon
+
+/// libnx `PadState` (56 bytes, 8-byte aligned). The fields Blood reads after `padUpdate`.
+@repr(C) @derive(Copy)
+pub struct PadState {
+    pub flags: u32,
+    pub style_set: u32,
+    pub attributes: u32,
+    pub pad0: u32,
+    pub buttons_cur: u64,
+    pub buttons_old: u64,
+    pub stick_l_x: i32,
+    pub stick_l_y: i32,
+    pub stick_r_x: i32,
+    pub stick_r_y: i32,
+    pub gc0: u32,
+    pub gc1: u32,
+}
+
+/// libnx `HidTouchScreenState` (656 bytes, 8-byte aligned), kept as `sampling_number`
+/// plus raw u32 words. `body[0]` is `count`; first touch `x`/`y` are `body[6]`/`body[7]`.
+@repr(C) @derive(Copy)
+pub struct TouchState {
+    pub sampling_number: u64,
+    pub body: [u32; 162],
+}
+
+pub const NPAD_STANDARD_STYLE_SET: u32 = 0x1Fu32
+pub const PAD_DEFAULT_MASK: u64 = 0x1_0000_0001u64
+
+// HidNpadButton bits (libnx hid.h).
+pub const BUTTON_A: u64 = 1u64
+pub const BUTTON_B: u64 = 2u64
+pub const BUTTON_X: u64 = 4u64
+pub const BUTTON_Y: u64 = 8u64
+pub const BUTTON_STICK_L: u64 = 16u64
+pub const BUTTON_STICK_R: u64 = 32u64
+pub const BUTTON_L: u64 = 64u64
+pub const BUTTON_R: u64 = 128u64
+pub const BUTTON_ZL: u64 = 256u64
+pub const BUTTON_ZR: u64 = 512u64
+pub const BUTTON_PLUS: u64 = 1024u64
+pub const BUTTON_MINUS: u64 = 2048u64
+pub const BUTTON_LEFT: u64 = 4096u64
+pub const BUTTON_UP: u64 = 8192u64
+pub const BUTTON_RIGHT: u64 = 16384u64
+pub const BUTTON_DOWN: u64 = 32768u64
+
+/// libnx system/input plus newlib `wmemcpy` for uploading the CPU shadow buffer as u32 words.
+pub extern service SwitchSys {
+    pub fn nwindowGetDefault() -> std.ffi.MutPtr<u8> = "nwindowGetDefault"
+    pub fn padConfigureInput(max_players: u32, style_set: u32) = "padConfigureInput"
+    pub fn padInitializeWithMask(mut pad: PadState, mask: u64) = "padInitializeWithMask"
+    pub fn padUpdate(mut pad: PadState) = "padUpdate"
+    pub fn hidInitializeTouchScreen() = "hidInitializeTouchScreen"
+    pub fn hidGetTouchScreenStates(mut states: TouchState, count: u64) -> u64 = "hidGetTouchScreenStates"
+    pub fn appletMainLoop() -> bool = "appletMainLoop"
+    pub fn appletSetAutoSleepDisabled(disabled: bool) -> u32 = "appletSetAutoSleepDisabled"
+    pub fn appletSetMediaPlaybackState(state: bool) -> u32 = "appletSetMediaPlaybackState"
+    pub fn appletReportUserIsActive() -> u32 = "appletReportUserIsActive"
+    pub fn wmemcpy(dst: std.ffi.MutPtr<u32>, src: [u32]) -> std.ffi.MutPtr<u32> = "wmemcpy"
+}
+
+/// Newlib allocation and byte-copy helpers used for deko3d metadata, audio buffers and shaders.
+pub extern service SwitchLibc {
+    pub fn memalign(alignment: u64, size: u64) -> Option<std.ffi.MutPtr<u8>> = "memalign"
+    pub fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+    pub fn memcpy(dst: std.ffi.MutPtr<u8>, src: [u8]) -> std.ffi.MutPtr<u8> = "memcpy"
+    pub fn memset(dst: std.ffi.MutPtr<u8>, value: i32, len: u64) -> std.ffi.MutPtr<u8> = "memset"
+}
+
+/// One frame's controller and touch state, read from an `InputState`.
+@derive(Copy)
+pub struct Input {
+    /// Buttons currently held (HidNpadButton bits).
+    pub buttons: u64,
+    /// Buttons that went down since the previous poll.
+    pub pressed: u64,
+    pub stick_l_x: i64,
+    pub stick_l_y: i64,
+    pub stick_r_x: i64,
+    pub stick_r_y: i64,
+    pub touching: bool,
+    /// True on the first frame a touch is present.
+    pub touch_started: bool,
+    /// First touch position when `touching`, else `0`.
+    pub touch_x: u32,
+    pub touch_y: u32,
+}
+
+/// Owns the libnx controller and touch-screen state across frames.
+pub struct InputState {
+    priv pad: PadState,
+    priv touch: TouchState,
+    priv was_touching: bool,
+}
+
+/// Configures player 1 input and the touch screen. Call once before polling.
+pub fn InputState.new() -> InputState needs { SwitchSys } {
+    SwitchSys.padConfigureInput(1u32, NPAD_STANDARD_STYLE_SET)
+    let pad: PadState = PadState {
+        flags: 0u32,
+        style_set: 0u32,
+        attributes: 0u32,
+        pad0: 0u32,
+        buttons_cur: 0u64,
+        buttons_old: 0u64,
+        stick_l_x: 0i32,
+        stick_l_y: 0i32,
+        stick_r_x: 0i32,
+        stick_r_y: 0i32,
+        gc0: 0u32,
+        gc1: 0u32,
+    }
+    SwitchSys.padInitializeWithMask(mut pad, PAD_DEFAULT_MASK)
+    SwitchSys.hidInitializeTouchScreen()
+    InputState {
+        pad: pad,
+        touch: TouchState { sampling_number: 0u64, body: [0u32; 162] },
+        was_touching: false,
+    }
+}
+
+/// Reads one frame of input.
+pub fn InputState.poll(mut s: InputState) -> Input needs { SwitchSys } {
+    let pad = s.pad
+    SwitchSys.padUpdate(mut pad)
+    s.pad = pad
+    s.touch.body[0] = 0u32
+    let touch_read: u64 = SwitchSys.hidGetTouchScreenStates(mut s.touch, 1u64)
+    let touching: bool = touch_read > 0u64 && s.touch.body[0] > 0u32
+    let touch_x: u32 = if touching { s.touch.body[6] } else { 0u32 }
+    let touch_y: u32 = if touching { s.touch.body[7] } else { 0u32 }
+    let touch_started: bool = touching && !s.was_touching
+    s.was_touching = touching
+    Input {
+        buttons: pad.buttons_cur,
+        pressed: (~pad.buttons_old) & pad.buttons_cur,
+        stick_l_x: pad.stick_l_x.to_i64(),
+        stick_l_y: pad.stick_l_y.to_i64(),
+        stick_r_x: pad.stick_r_x.to_i64(),
+        stick_r_y: pad.stick_r_y.to_i64(),
+        touching: touching,
+        touch_started: touch_started,
+        touch_x: touch_x,
+        touch_y: touch_y,
+    }
+}
+
+/// True while the application should keep running (not returning to the home menu / exiting).
+pub fn applet_loop() -> bool needs { SwitchSys } {
+    SwitchSys.appletMainLoop()
+}
+
+/// Disables auto-sleep and enables media playback for the duration of the app.
+pub fn applet_begin() needs { SwitchSys } {
+    let _ = SwitchSys.appletSetAutoSleepDisabled(true)
+    let _ = SwitchSys.appletSetMediaPlaybackState(true)
+}
+
+/// Restores auto-sleep and stops media playback before exiting.
+pub fn applet_end() needs { SwitchSys } {
+    let _ = SwitchSys.appletSetMediaPlaybackState(false)
+    let _ = SwitchSys.appletSetAutoSleepDisabled(false)
+}
+
+/// Lets the system know the user is actively playing, so it does not dim or sleep.
+pub fn applet_report_active() needs { SwitchSys } {
+    let _ = SwitchSys.appletReportUserIsActive()
+}
+
+test "Horizon input ABI struct sizes match libnx headers" {
+    assert std.mem.size_of<PadState>() == 56u64
+    assert std.mem.size_of<TouchState>() == 656u64
+}

@@ -1,0 +1,279 @@
+/// LAN peer state exchange.
+/// Every console broadcasts a small UDP state packet and tracks one remote peer.
+namespace horizon
+
+pub extern service SwitchNet {
+    pub fn socketGetDefaultInitConfig() -> std.ffi.Ptr<u8> = "socketGetDefaultInitConfig";
+    pub fn socketInitialize(config: std.ffi.Ptr<u8>) -> u32 = "socketInitialize";
+    pub fn socketExit() = "socketExit";
+    pub fn nifmInitialize(service_type: u32) -> u32 = "nifmInitialize";
+    pub fn nifmExit() = "nifmExit";
+    pub fn randomGet64() -> u64 = "randomGet64";
+    pub fn nifmGetCurrentIpConfigInfo(
+        mut current_addr: u32,
+        mut subnet_mask: u32,
+        mut gateway: u32,
+        mut primary_dns: u32,
+        mut secondary_dns: u32,
+    ) -> u32 = "nifmGetCurrentIpConfigInfo";
+}
+
+pub const WIRELESS_PORT: u16 = 27991u16
+pub const PEER_TIMEOUT_FRAMES: u64 = 180u64
+pub const PACKET_BYTES: u64 = 52u64
+
+@derive(Copy)
+pub struct PeerPacket {
+    pub id: u32,
+    pub seq: u32,
+    pub x: i64,
+    pub y: i64,
+    pub tilt: i64,
+    pub theme: u64,
+    pub score: u64,
+}
+
+pub struct PeerState {
+    pub active: bool,
+    pub id: u32,
+    pub x: i64,
+    pub y: i64,
+    pub tilt: i64,
+    pub theme: u64,
+    pub score: u64,
+    pub last_frame: u64,
+    pub addr: Option<std.sys.SocketAddr>,
+}
+
+pub fn PeerState.empty() -> PeerState {
+    PeerState {
+        active: false,
+        id: 0u32,
+        x: 0i64,
+        y: 0i64,
+        tilt: 0i64,
+        theme: 0u64,
+        score: 0u64,
+        last_frame: 0u64,
+        addr: Option.None,
+    }
+}
+
+/// The console's current IPv4 address in host order (`0` when no LAN address is assigned).
+pub fn local_ip_bits() -> u32 needs { SwitchNet } {
+    if SwitchNet.nifmInitialize(0u32) == 0u32 {
+        defer SwitchNet.nifmExit()
+        let cur: u32 = 0u32
+        let mask: u32 = 0u32
+        let gw: u32 = 0u32
+        let d1: u32 = 0u32
+        let d2: u32 = 0u32
+        let rc: u32 = SwitchNet.nifmGetCurrentIpConfigInfo(mut cur, mut mask, mut gw, mut d1, mut d2)
+        if rc == 0u32 && cur != 0u32 {
+            let o0: u8 = (cur & 0xFFu32).to_u8()
+            let o1: u8 = ((cur >> 8u32) & 0xFFu32).to_u8()
+            let o2: u8 = ((cur >> 16u32) & 0xFFu32).to_u8()
+            let o3: u8 = ((cur >> 24u32) & 0xFFu32).to_u8()
+            return std.sys.Ipv4Addr.from_octets([o0, o1, o2, o3]).bits()
+        }
+    }
+    0u32
+}
+
+/// The local `/24` network base (`a.b.c.0`) in host order, falling back to 192.168.0.0.
+/// Unicast discovery uses it because many Wi-Fi access points filter UDP broadcasts.
+pub fn local_scan_base() -> u32 needs { SwitchNet } {
+    let ip: u32 = local_ip_bits()
+    if ip != 0u32 { ip & 0xFFFFFF00u32 } else { 0xC0A80000u32 }
+}
+
+pub fn net_start() -> bool needs { SwitchNet } {
+    let cfg = SwitchNet.socketGetDefaultInitConfig()
+    SwitchNet.socketInitialize(cfg) == 0u32
+}
+
+pub fn net_stop() needs { SwitchNet } {
+    SwitchNet.socketExit()
+}
+
+/// A per-console id so loopback and the sender's own packets are ignored. The console's LAN
+/// IP is unique on the local network; fall back to 1 if no address is assigned yet.
+pub fn local_peer_id() -> u32 needs { SwitchNet } {
+    let ip: u32 = local_ip_bits()
+    let salt: u32 = SwitchNet.randomGet64().to_u32()
+    let mixed: u32 = ip ^ salt
+    if mixed != 0u32 { mixed } else { 1u32 }
+}
+
+pub fn encode_packet(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    seq: u32,
+    x: i64,
+    y: i64,
+    tilt: i64,
+    theme: u64,
+    score: u64,
+) {
+    out.clear()
+    out.push_byte(66u8)   // B
+    out.push_byte(82u8)   // R
+    out.push_byte(75u8)   // K
+    out.push_byte(49u8)   // 1
+    out.push_u32_le(id)
+    out.push_u32_le(seq)
+    out.push_u64_le(x.to_u64())
+    out.push_u64_le(y.to_u64())
+    out.push_u64_le(tilt.to_u64())
+    out.push_u64_le(theme)
+    out.push_u64_le(score)
+}
+
+pub fn decode_packet(raw: [u8]) -> Option<PeerPacket> {
+    if raw.len() < PACKET_BYTES { return Option.None }
+    if raw[0] != 66u8 || raw[1] != 82u8 || raw[2] != 75u8 || raw[3] != 49u8 {
+        return Option.None
+    }
+    Option.Some {
+        value: PeerPacket {
+            id: std.bytes.load_u32_le(raw, 4u64),
+            seq: std.bytes.load_u32_le(raw, 8u64),
+            x: std.bytes.load_i64_le(raw, 12u64),
+            y: std.bytes.load_i64_le(raw, 20u64),
+            tilt: std.bytes.load_i64_le(raw, 28u64),
+            theme: std.bytes.load_u64_le(raw, 36u64),
+            score: std.bytes.load_u64_le(raw, 44u64),
+        },
+    }
+}
+
+/// Broadcasts one state packet; network errors are ignored so the game keeps running offline.
+pub fn send_state(
+    fd: std.os.Fd,
+    dst: std.sys.SocketAddr,
+    mut tx: std.bytes.Bytes,
+    id: u32,
+    seq: u32,
+    x: i64,
+    y: i64,
+    tilt: i64,
+    theme: u64,
+    score: u64,
+) needs { std.sys.Net } {
+    encode_packet(mut tx, id, seq, x, y, tilt, theme, score)
+    let _ = std.sys.Net.send_to(fd, dst, tx.view_of()) ?? 0u64
+}
+
+/// Drains every queued datagram on the non-blocking socket and folds non-self peers into `peer`.
+pub fn poll_peer(
+    fd: std.os.Fd,
+    self_id: u32,
+    frame: u64,
+    mut rx: std.bytes.Bytes,
+    mut peer: PeerState,
+) needs { std.sys.Net } {
+    loop {
+        rx.clear()
+        let info = std.sys.Net.recv_from(fd, mut rx, 128u64) ?? break
+        let raw: [u8] = rx.view_of()
+        match decode_packet(raw) {
+            Option.Some(pkt) => {
+                if pkt.id != self_id {
+                    peer = PeerState {
+                        active: true,
+                        id: pkt.id,
+                        x: pkt.x,
+                        y: pkt.y,
+                        tilt: pkt.tilt,
+                        theme: pkt.theme,
+                        score: pkt.score,
+                        last_frame: frame,
+                        addr: Option.Some(info.addr),
+                    }
+                }
+            },
+            Option.None => (),
+        }
+        if info.len == 0u64 { break }
+    }
+}
+
+pub fn peer_visible(peer: PeerState, frame: u64) -> bool {
+    peer.active && frame <= peer.last_frame + PEER_TIMEOUT_FRAMES
+}
+
+/// Enables LAN broadcast and non-blocking receive on the bound UDP socket.
+pub fn configure_socket(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.set_broadcast(fd, true)) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match (try std.sys.Net.set_nonblocking(fd, true)) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    true
+}
+
+test "peer packet encodes and decodes all fields" {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_packet(mut tx, 0x11223344u32, 42u32, 123i64, 456i64, -17i64, 2u64, 987654u64)
+    assert tx.view_of().len() == 52u64
+    match decode_packet(tx.view_of()) {
+        Option.Some(pkt) => {
+            assert pkt.id == 0x11223344u32
+            assert pkt.seq == 42u32
+            assert pkt.x == 123i64 && pkt.y == 456i64 && pkt.tilt == -17i64
+            assert pkt.theme == 2u64 && pkt.score == 987654u64
+        },
+        Option.None => assert false,
+    }
+}
+
+test "peer packet rejects short or wrong-magic datagrams" {
+    let short: [u8; 8] = [66u8, 82u8, 75u8, 49u8, 0u8, 0u8, 0u8, 0u8]
+    match decode_packet(short) {
+        Option.None => assert true,
+        Option.Some(_) => assert false,
+    }
+    let bad: [u8; 52] = [0u8; 52]
+    match decode_packet(bad) {
+        Option.None => assert true,
+        Option.Some(_) => assert false,
+    }
+}
+
+test "wireless send_state and poll_peer exchange a rocket over UDP loopback" {
+    provide { std.sys.Net.Live } {
+        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move b)
+        let port_a: u16 = std.sys.Net.local_port(a)?
+        std.sys.Net.set_nonblocking(a, true)?
+        let dst: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port_a)
+        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        send_state(b, dst, mut tx, 7u32, 3u32, 111i64, 222i64, -5i64, 2u64, 1234u64)
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        let peer: PeerState = PeerState.empty()
+        poll_peer(a, 999u32, 10u64, mut rx, mut peer)
+        assert peer.active
+        assert peer.id == 7u32
+        assert peer.x == 111i64 && peer.y == 222i64 && peer.tilt == -5i64
+        assert peer.theme == 2u64 && peer.score == 1234u64
+        assert peer_visible(peer, 10u64)
+        assert !peer_visible(peer, 10u64 + PEER_TIMEOUT_FRAMES + 1u64)
+    }
+}
+
+test "Horizon BSD sockaddr layouts decode to the same endpoints" {
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192u8, 168u8, 0u8, 36u8])
+    let port: u16 = WIRELESS_PORT
+    let sa4 = std.os.sockaddr_in_for(4u8, std.os.htons(port), std.os.htonl(ip.bits()))
+    let dec4 = std.os.sockaddr_decode_for(4u8, sa4, 16u32)?
+    assert dec4 == std.sys.SocketAddr.v4(ip, port)
+    let oct: [u8; 16] = [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8]
+    let sa6 = std.os.sockaddr_in6_for(4u8, std.os.htons(port), oct, 7u32)
+    let dec6 = std.os.sockaddr_decode_for(4u8, sa6, 28u32)?
+    assert dec6 == std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(oct), port, 7u32)
+}

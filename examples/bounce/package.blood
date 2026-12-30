@@ -1,0 +1,11 @@
+/// Minimal bouncing-square example game built on the horizon library.
+Package {
+    name: "bounce"
+    version: "0.1.0"
+    src: "."
+    entry: "bounce.main"
+    deps: [
+        Dep { name: "horizon", source: .Path { path: "../../horizon" }, allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

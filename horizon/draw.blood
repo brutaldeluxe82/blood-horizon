@@ -1,0 +1,344 @@
+/// Software framebuffer drawing primitives for a linear RGBA8888 u32 pixel buffer.
+///
+/// Every drawing call takes the whole buffer, its row stride in pixels and the visible
+/// width/height so clips happen per primitive; coordinates are i64 except glyph/text anchors.
+namespace horizon
+
+@overflow(wrap)
+pub fn rgba(r: u64, g: u64, b: u64) -> u32 {
+    ((r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24)).to_u32()
+}
+
+/// Triangle wave in 0..=512.
+@overflow(wrap)
+pub fn tri(x: u64) -> u64 {
+    let m = x & 1023
+    if m < 512 { m } else { 1023 - m }
+}
+
+@overflow(wrap)
+pub fn isqrt(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    x
+}
+
+@derive(Copy)
+pub struct Rgb { pub r: u64, pub g: u64, pub b: u64 }
+
+pub fn rgb(r: u64, g: u64, b: u64) -> Rgb {
+    Rgb { r: r, g: g, b: b }
+}
+
+@overflow(wrap)
+pub fn mix_channel(a: u64, b: u64, t: u64) -> u64 {
+    if b >= a { a + (b - a) * t / 255 } else { a - (a - b) * t / 255 }
+}
+
+pub fn mix(a: Rgb, b: Rgb, t: u64) -> Rgb {
+    Rgb {
+        r: mix_channel(a.r, b.r, t),
+        g: mix_channel(a.g, b.g, t),
+        b: mix_channel(a.b, b.b, t),
+    }
+}
+
+/// Clamps v to lo..=hi.
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ---------------------------------------------------------------------------
+// Tiny 5x7 bitmap font
+// ---------------------------------------------------------------------------
+
+pub fn glyph(c: u8) -> [u8] {
+    match c {
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [14, 16, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 1, 14],
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 15],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [31, 4, 4, 4, 4, 4, 31],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 27, 17],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '/' => [1, 1, 2, 4, 8, 16, 16],
+        _ => [0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+pub fn text_width(text: str, scale: u64) -> u64 {
+    if text.len() == 0 { 0 } else { (text.len() * 6 - 1) * scale }
+}
+
+@overflow(wrap)
+pub fn draw_glyph(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    at_x: u64,
+    at_y: u64,
+    scale: u64,
+    c: u8,
+    color: u32,
+) {
+    let rows = glyph(c)
+    let gy: u64 = 0
+    while gy < 7 {
+        let bits = rows[gy].to_u64()
+        let gx: u64 = 0
+        while gx < 5 {
+            if ((bits >> (4 - gx)) & 1) != 0 {
+                let px0 = at_x + gx * scale
+                let py0 = at_y + gy * scale
+                let sy: u64 = 0
+                while sy < scale {
+                    let py = py0 + sy
+                    if py < height {
+                        let sx: u64 = 0
+                        while sx < scale {
+                            let px = px0 + sx
+                            if px < width {
+                                pixels[py * stride_px + px] = color
+                            }
+                            sx += 1
+                        }
+                    }
+                    sy += 1
+                }
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+}
+
+@overflow(wrap)
+pub fn draw_text(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    at_x: u64,
+    at_y: u64,
+    scale: u64,
+    text: str,
+    color: u32,
+) {
+    let cursor = at_x
+    let i: u64 = 0
+    while i < text.len() {
+        draw_glyph(
+            mut pixels,
+            stride_px,
+            width,
+            height,
+            cursor,
+            at_y,
+            scale,
+            text.byte(i),
+            color,
+        )
+        cursor += 6 * scale
+        i += 1
+    }
+}
+
+/// Draws a signed, zero-padded five-digit number (e.g. `+01234`).
+@overflow(wrap)
+pub fn draw_signed5(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    at_x: u64,
+    at_y: u64,
+    scale: u64,
+    value: i64,
+    color: u32,
+) -> u64 {
+    let x = at_x
+    let negative = value < 0
+    let rem = if negative { (-value).to_u64() } else { value.to_u64() }
+    let sign: u8 = if negative { '-' } else { '+' }
+    draw_glyph(mut pixels, stride_px, width, height, x, at_y, scale, sign, color)
+    x += 6 * scale
+    let div = 10000u64
+    while div > 0 {
+        let digit = rem / div
+        let next_rem = rem % div
+        let ch = 48 + digit.to_u8()
+        draw_glyph(mut pixels, stride_px, width, height, x, at_y, scale, ch, color)
+        x += 6 * scale
+        rem = next_rem
+        div /= 10
+    }
+    x
+}
+
+/// Draws a fixed-width, zero-padded six-digit unsigned number.
+@overflow(wrap)
+pub fn draw_unsigned6(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    at_x: u64,
+    at_y: u64,
+    scale: u64,
+    value: u64,
+    color: u32,
+) -> u64 {
+    let x = at_x
+    let rem = value % 1000000
+    let div = 100000u64
+    while div > 0 {
+        let digit = rem / div
+        rem %= div
+        draw_glyph(
+            mut pixels, stride_px, width, height,
+            x, at_y, scale, 48 + digit.to_u8(), color,
+        )
+        x += 6 * scale
+        div /= 10
+    }
+    x
+}
+
+@overflow(wrap)
+pub fn draw_line(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    start_x: i64,
+    start_y: i64,
+    x1: i64,
+    y1: i64,
+    color: u32,
+) {
+    let x0 = start_x
+    let y0 = start_y
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let dy = if y1 > y0 { y0 - y1 } else { y1 - y0 }
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+    loop {
+        if x0 >= 0 && x0 < wi && y0 >= 0 && y0 < hi {
+            pixels[y0.to_u64() * stride_px + x0.to_u64()] = color
+        }
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = err * 2
+        if e2 >= dy {
+            err += dy
+            x0 += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y0 += sy
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fill_span(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    y: i64,
+    start_x: i64,
+    end_x: i64,
+    color: u32,
+) {
+    let hi = height.to_i64()
+    if y < 0 || y >= hi { return }
+    let wi = width.to_i64()
+    let x0 = if start_x < 0 { 0 } else { start_x }
+    let x1 = if end_x > wi { wi } else { end_x }
+    if x0 >= x1 { return }
+    let row = y.to_u64() * stride_px
+    let x = x0
+    while x < x1 {
+        pixels[row + x.to_u64()] = color
+        x += 1
+    }
+}
+
+@overflow(wrap)
+pub fn fill_circle(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    center_x: i64,
+    center_y: i64,
+    radius: i64,
+    color: u32,
+) {
+    if radius <= 0 { return }
+    let r2 = (radius * radius).to_u64()
+    let dy = -radius
+    while dy <= radius {
+        let d2 = (dy * dy).to_u64()
+        let half = isqrt(r2 - d2).to_i64()
+        fill_span(
+            mut pixels, stride_px, width, height,
+            center_y + dy, center_x - half, center_x + half + 1, color,
+        )
+        dy += 1
+    }
+}
+
+test "isqrt rounds down" {
+    assert isqrt(0) == 0
+    assert isqrt(1) == 1
+    assert isqrt(15) == 3
+    assert isqrt(16) == 4
+    assert isqrt(144) == 12
+}
+
+test "mix interpolates both directions" {
+    assert mix_channel(10, 20, 0) == 10
+    assert mix_channel(10, 20, 255) == 20
+    assert mix_channel(20, 10, 255) == 10
+}
+

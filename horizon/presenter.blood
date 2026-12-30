@@ -1,0 +1,468 @@
+/// High-level deko3d presenter: owns device, queue, swapchain, shader upload and the
+/// CPU-framebuffer -> texture -> fullscreen blit pipeline. A game fills a linear RGBA8888
+/// u32 buffer and calls render() once per frame.
+namespace horizon
+
+priv const ARENA_BYTES: u64 = 2048u64
+priv const OFF_FB_IMAGES: u64 = 0u64
+priv const OFF_FB_VIEWS: u64 = 256u64
+priv const OFF_TEX_IMAGE: u64 = 352u64
+priv const OFF_TEX_VIEW: u64 = 480u64
+priv const OFF_SHADERS: u64 = 528u64
+priv const OFF_FENCE: u64 = 784u64
+priv const OFF_DESCS: u64 = 896u64
+priv const OFF_IMG_PTRS: u64 = 960u64
+priv const OFF_HANDLE: u64 = 976u64
+priv const DYN_CMD_OFFSET: u32 = 0x10000u32
+priv const DYN_CMD_SIZE: u32 = 0x4000u32
+priv const DESC_OFFSET: u32 = 0x14000u32
+priv const UNIFORM_OFFSET: u32 = 0x14100u32
+priv const DATA_SIZE: u32 = 0x15000u32 // align_up(0x14200, 0x1000)
+priv const MAX_SHADER_BYTES: u64 = 0x8000u64
+
+priv fn align_up_u32(value: u32, alignment: u32) -> u32 {
+    ((value + alignment - 1u32) / alignment) * alignment
+}
+
+priv fn align_up_u64(value: u64, alignment: u64) -> u64 {
+    ((value + alignment - 1u64) / alignment) * alignment
+}
+
+/// Defaults of DkImageView (deko3d.h) written into stable GPU metadata memory.
+priv fn write_image_view(view_addr: u64, image_addr: u64) needs { std.Unsafe } {
+    let view = std.ffi.MutPtr.from_raw<DkImageView>(view_addr)
+    view.write(DkImageView {
+        p_image: std.ffi.MutPtr.from_raw<u8>(image_addr),
+        type_: 0u32,
+        format: 0u32,
+        swizzle: [2u32, 3u32, 4u32, 5u32],
+        ds_source: 0u32,
+        layer_offset: 0u16,
+        layer_count: 0u16,
+        mip_level_offset: 0u8,
+        mip_level_count: 0u8,
+        pad: [0u8; 6],
+    })
+}
+
+/// Owns the GPU presentation state and the CPU shadow upload buffer for one surface size.
+pub struct Presenter {
+    priv device: std.ffi.MutPtr<u8>,
+    priv queue: std.ffi.MutPtr<u8>,
+    priv swapchain: std.ffi.MutPtr<u8>,
+    priv image_mem: std.ffi.MutPtr<u8>,
+    priv code_mem: std.ffi.MutPtr<u8>,
+    priv upload_mem: std.ffi.MutPtr<u8>,
+    priv data_mem: std.ffi.MutPtr<u8>,
+    priv cmdbuf: std.ffi.MutPtr<u8>,
+    priv dyncmd: std.ffi.MutPtr<u8>,
+    priv fence: std.ffi.MutPtr<DkFence>,
+    priv arena: std.ffi.MutPtr<u8>,
+    priv upload_u32: std.ffi.MutPtr<u32>,
+    priv uniform_gpu: u64,
+    priv cmds_bind0: u64,
+    priv cmds_bind1: u64,
+    priv cmds_render: u64,
+    priv width: u32,
+    priv height: u32,
+    priv rendered_any: bool,
+}
+
+/// Creates a presenter that blits the CPU framebuffer with the embedded default shader.
+pub fn Presenter.new(width: u32, height: u32) -> Option<Presenter> needs { DekoSys, SwitchSys, SwitchLibc, std.Unsafe } {
+    Presenter.new_with_shaders(width, height, DEFAULT_BLIT_VSH, DEFAULT_BLIT_FSH)
+}
+
+/// Creates a presenter with custom uam-compiled DKSH vertex and fragment shader bytecode.
+/// The fragment shader samples the CPU framebuffer through sampler binding 0 and may read
+/// the ShaderParams uniform block at binding 0.
+pub fn Presenter.new_with_shaders(
+    width: u32,
+    height: u32,
+    vsh_bytes: [u8],
+    fsh_bytes: [u8],
+) -> Option<Presenter> needs { DekoSys, SwitchSys, SwitchLibc, std.Unsafe } {
+    if width == 0u32 || height == 0u32 { return Option.None }
+    if vsh_bytes.len() == 0u64 || fsh_bytes.len() == 0u64 { return Option.None }
+    if vsh_bytes.len() > MAX_SHADER_BYTES || fsh_bytes.len() > MAX_SHADER_BYTES {
+        return Option.None
+    }
+    let arena_opt = SwitchLibc.memalign(256u64, ARENA_BYTES)
+    let Option.Some(arena) = arena_opt else { return Option.None }
+    let arena_base = arena.raw()
+
+    let _ = SwitchLibc.memset(
+        std.ffi.MutPtr.from_raw<u8>(arena_base + OFF_FENCE),
+        0i32,
+        64u64,
+    )
+    let null_ptr = std.ffi.MutPtr.null<u8>()
+
+    let device = DekoSys.dkDeviceCreate(DkDeviceMaker {
+        user_data: null_ptr,
+        cb_debug: null_ptr,
+        cb_alloc: null_ptr,
+        cb_free: null_ptr,
+        flags: 0u32,
+        pad: 0u32,
+    })
+
+    let queue = DekoSys.dkQueueCreate(DkQueueMaker {
+        device: device,
+        flags: 1u32,
+        command_memory_size: 0x10000u32,
+        flush_threshold: 0x2000u32,
+        per_warp_scratch_memory_size: 0x800u32,
+        max_concurrent_compute_jobs: 128u32,
+        pad: 0u32,
+    })
+
+    // RGBA8 swapchain images: Render | Present | HwCompression.
+    let fb_layout_maker = DkImageLayoutMaker {
+        device: device,
+        type_: 2u32,
+        flags: 0x504u32,
+        format: 28u32,
+        ms_mode: 0u32,
+        dimensions: [width, height, 0u32],
+        mip_levels: 1u32,
+        pitch_stride: 0u32,
+        pad: 0u32,
+    }
+    let fb_layout: DkImageLayout = DkImageLayout { words: [0u64; 16] }
+    DekoSys.dkImageLayoutInitialize(mut fb_layout, fb_layout_maker)
+    let fb_size = align_up_u64(
+        DekoSys.dkImageLayoutGetSize(fb_layout),
+        DekoSys.dkImageLayoutGetAlignment(fb_layout).to_u64(),
+    )
+
+    // CPU shadow texture: RGBA8 2D image, block-linear, no special usage flags.
+    let tex_layout_maker = DkImageLayoutMaker {
+        device: device,
+        type_: 2u32,
+        flags: 0u32,
+        format: 28u32,
+        ms_mode: 0u32,
+        dimensions: [width, height, 0u32],
+        mip_levels: 1u32,
+        pitch_stride: 0u32,
+        pad: 0u32,
+    }
+    let tex_layout: DkImageLayout = DkImageLayout { words: [0u64; 16] }
+    DekoSys.dkImageLayoutInitialize(mut tex_layout, tex_layout_maker)
+    let tex_size = align_up_u64(
+        DekoSys.dkImageLayoutGetSize(tex_layout),
+        DekoSys.dkImageLayoutGetAlignment(tex_layout).to_u64(),
+    )
+    let tex_offset = align_up_u64(
+        fb_size * 2u64,
+        DekoSys.dkImageLayoutGetAlignment(tex_layout).to_u64(),
+    )
+
+    let image_mem = DekoSys.dkMemBlockCreate(DkMemBlockMaker {
+        device: device,
+        size: (tex_offset + tex_size).to_u32(),
+        flags: 0x28u32, // GpuCached | Image
+        storage: null_ptr,
+    })
+
+    let fb0 = std.ffi.MutPtr.from_raw<DkImage>(arena_base + OFF_FB_IMAGES)
+    let fb1 = std.ffi.MutPtr.from_raw<DkImage>(arena_base + OFF_FB_IMAGES + 128u64)
+    let tex_image = std.ffi.MutPtr.from_raw<DkImage>(arena_base + OFF_TEX_IMAGE)
+    DekoSys.dkImageInitialize(fb0, fb_layout, image_mem, 0u32)
+    DekoSys.dkImageInitialize(fb1, fb_layout, image_mem, fb_size.to_u32())
+    DekoSys.dkImageInitialize(tex_image, tex_layout, image_mem, tex_offset.to_u32())
+    write_image_view(arena_base + OFF_FB_VIEWS, fb0.raw())
+    write_image_view(arena_base + OFF_FB_VIEWS + 48u64, fb1.raw())
+    let tex_view_addr = arena_base + OFF_TEX_VIEW
+    write_image_view(tex_view_addr, tex_image.raw())
+
+    let img_ptrs = std.ffi.MutPtr.from_raw<u64>(arena_base + OFF_IMG_PTRS)
+    img_ptrs.write_at(0u64, fb0.raw())
+    img_ptrs.write_at(1u64, fb1.raw())
+    let swapchain = DekoSys.dkSwapchainCreate(DkSwapchainMaker {
+        device: device,
+        native_window: SwitchSys.nwindowGetDefault(),
+        p_images: std.ffi.MutPtr.from_raw<u8>(arena_base + OFF_IMG_PTRS),
+        num_images: 2u32,
+        pad: 0u32,
+    })
+
+    // Shader code memory and uam-compiled DKSH bytecode.
+    let code_mem = DekoSys.dkMemBlockCreate(DkMemBlockMaker {
+        device: device,
+        size: 0x10000u32,
+        flags: 0x19u32, // CpuUncached | GpuCached | Code
+        storage: null_ptr,
+    })
+    let code_cpu = DekoSys.dkMemBlockGetCpuAddr(code_mem)
+    let vsh_offset: u32 = 0u32
+    let fsh_offset: u32 = align_up_u32(vsh_bytes.len().to_u32(), 0x100u32)
+    let _ = SwitchLibc.memcpy(
+        std.ffi.MutPtr.from_raw<u8>(code_cpu.raw() + vsh_offset.to_u64()),
+        vsh_bytes,
+    )
+    let _ = SwitchLibc.memcpy(
+        std.ffi.MutPtr.from_raw<u8>(code_cpu.raw() + fsh_offset.to_u64()),
+        fsh_bytes,
+    )
+    let vsh = std.ffi.MutPtr.from_raw<DkShader>(arena_base + OFF_SHADERS)
+    let fsh = std.ffi.MutPtr.from_raw<DkShader>(arena_base + OFF_SHADERS + 128u64)
+    DekoSys.dkShaderInitialize(vsh, DkShaderMaker {
+        code_mem: code_mem,
+        control: null_ptr,
+        code_offset: vsh_offset,
+        program_id: 0u32,
+    })
+    DekoSys.dkShaderInitialize(fsh, DkShaderMaker {
+        code_mem: code_mem,
+        control: null_ptr,
+        code_offset: fsh_offset,
+        program_id: 0u32,
+    })
+
+    // CPU -> GPU linear staging buffer for the shadow framebuffer.
+    let upload_size = align_up_u64(
+        width.to_u64() * height.to_u64() * 4u64,
+        0x1000u64,
+    )
+    let upload_mem = DekoSys.dkMemBlockCreate(DkMemBlockMaker {
+        device: device,
+        size: upload_size.to_u32(),
+        flags: 0x9u32, // CpuUncached | GpuCached
+        storage: null_ptr,
+    })
+    let upload_cpu = DekoSys.dkMemBlockGetCpuAddr(upload_mem)
+    let upload_gpu = DekoSys.dkMemBlockGetGpuAddr(upload_mem)
+    let upload_u32 = std.ffi.MutPtr.from_raw<u32>(upload_cpu.raw())
+
+    // Command memory (64 KiB static + 16 KiB dynamic) + descriptors (64 B) + uniform block (256 B).
+    let data_mem = DekoSys.dkMemBlockCreate(DkMemBlockMaker {
+        device: device,
+        size: DATA_SIZE,
+        flags: 0x9u32, // CpuUncached | GpuCached
+        storage: null_ptr,
+    })
+    let data_gpu = DekoSys.dkMemBlockGetGpuAddr(data_mem)
+
+    // Image + sampler descriptors, initialized in CPU memory and copied once into GPU memory.
+    let desc_addr = arena_base + OFF_DESCS
+    let image_desc = std.ffi.MutPtr.from_raw<DkImageDescriptor>(desc_addr)
+    let sampler_desc = std.ffi.MutPtr.from_raw<DkSamplerDescriptor>(desc_addr + 32u64)
+    DekoSys.dkImageDescriptorInitialize(
+        image_desc,
+        std.ffi.MutPtr.from_raw<DkImageView>(tex_view_addr),
+        false,
+        false,
+    )
+    let sampler = DkSampler {
+        min_filter: 2u32,
+        mag_filter: 2u32,
+        mip_filter: 1u32,
+        wrap_mode: [2u32, 2u32, 0u32],
+        lod_clamp_min: 0.0f32,
+        lod_clamp_max: 1000.0f32,
+        lod_bias: 0.0f32,
+        lod_snap: 0.0f32,
+        compare_enable: 0u8,
+        pad: [0u8; 3],
+        compare_op: 2u32,
+        border_color: [0u32; 4],
+        max_anisotropy: 1.0f32,
+        reduction_mode: 0u32,
+    }
+    DekoSys.dkSamplerDescriptorInitialize(sampler_desc, sampler)
+    let tex_handle_ptr = std.ffi.MutPtr.from_raw<u32>(arena_base + OFF_HANDLE)
+    tex_handle_ptr.write(0u32)
+
+    let cmdbuf = DekoSys.dkCmdBufCreate(DkCmdBufMaker {
+        device: device,
+        user_data: null_ptr,
+        cb_add_mem: null_ptr,
+    })
+    DekoSys.dkCmdBufAddMemory(cmdbuf, data_mem, 0u32, 0x10000u32)
+    let dyncmd = DekoSys.dkCmdBufCreate(DkCmdBufMaker {
+        device: device,
+        user_data: null_ptr,
+        cb_add_mem: null_ptr,
+    })
+    DekoSys.dkCmdBufAddMemory(dyncmd, data_mem, DYN_CMD_OFFSET, DYN_CMD_SIZE)
+
+    // Upload descriptors to GPU-visible data memory via the copy engine.
+    let desc_gpu = data_gpu + DESC_OFFSET.to_u64()
+    DekoSys.dkCmdBufPushData(
+        cmdbuf,
+        desc_gpu,
+        std.ffi.MutPtr.from_raw<u8>(desc_addr),
+        64u32,
+    )
+    DekoSys.dkQueueSubmitCommands(queue, DekoSys.dkCmdBufFinishList(cmdbuf))
+    DekoSys.dkQueueFlush(queue)
+    DekoSys.dkQueueWaitIdle(queue)
+    DekoSys.dkCmdBufClear(cmdbuf)
+
+    // One static command list per swapchain slot binding its render target view.
+    DekoSys.dkCmdBufBindRenderTargets(
+        cmdbuf,
+        DkRenderTargets { view: std.ffi.MutPtr.from_raw<u8>(arena_base + OFF_FB_VIEWS) },
+        1u32,
+        Option.None,
+    )
+    let cmds_bind0 = DekoSys.dkCmdBufFinishList(cmdbuf)
+    DekoSys.dkCmdBufBindRenderTargets(
+        cmdbuf,
+        DkRenderTargets { view: std.ffi.MutPtr.from_raw<u8>(arena_base + OFF_FB_VIEWS + 48u64) },
+        1u32,
+        Option.None,
+    )
+    let cmds_bind1 = DekoSys.dkCmdBufFinishList(cmdbuf)
+
+    // Main render list: copy shadow upload -> RGBA8 texture, then fullscreen shader draw.
+    DekoSys.dkCmdBufSetViewports(cmdbuf, 0u32, DkViewport {
+        x: 0.0f32,
+        y: 0.0f32,
+        width: width.to_f32(),
+        height: height.to_f32(),
+        near: 0.0f32,
+        far: 1.0f32,
+    }, 1u32)
+    DekoSys.dkCmdBufSetScissors(cmdbuf, 0u32, DkScissor {
+        x: 0u32,
+        y: 0u32,
+        width: width,
+        height: height,
+    }, 1u32)
+    DekoSys.dkCmdBufClearColor(cmdbuf, 0u32, 0xFu32, DkClearColor {
+        r: 0.0f32,
+        g: 0.0f32,
+        b: 0.0f32,
+        a: 1.0f32,
+    })
+    DekoSys.dkCmdBufCopyBufferToImage(
+        cmdbuf,
+        DkCopyBuf {
+            addr: upload_gpu,
+            row_length: (width.to_u64() * 4u64).to_u32(),
+            image_height: 0u32,
+        },
+        std.ffi.MutPtr.from_raw<DkImageView>(tex_view_addr),
+        DkImageRect {
+            x: 0u32,
+            y: 0u32,
+            z: 0u32,
+            width: width,
+            height: height,
+            depth: 1u32,
+        },
+        0u32,
+    )
+    DekoSys.dkCmdBufBarrier(cmdbuf, 4u32, 1u32) // Full + invalidate image cache
+    DekoSys.dkCmdBufBindShaders(cmdbuf, 0x1Fu32, DkShaderPtrs {
+        vertex: std.ffi.MutPtr.from_raw<u8>(vsh.raw()),
+        fragment: std.ffi.MutPtr.from_raw<u8>(fsh.raw()),
+    }, 2u32)
+    DekoSys.dkCmdBufBindRasterizerState(cmdbuf, DkRasterizerState { raw: 0x651u32 }) // cull disabled
+    DekoSys.dkCmdBufBindColorState(cmdbuf, DkColorState { raw: 0x80300u32 })
+    DekoSys.dkCmdBufBindColorWriteState(cmdbuf, DkColorWriteState { masks: 0xFFFFFFFFu32 })
+    DekoSys.dkCmdBufBindImageDescriptorSet(cmdbuf, desc_gpu, 1u32)
+    DekoSys.dkCmdBufBindSamplerDescriptorSet(cmdbuf, desc_gpu + 32u64, 1u32)
+    DekoSys.dkCmdBufBindTextures(cmdbuf, 4u32, 0u32, DkResHandleBox { handle: 0u32 }, 1u32)
+    let uniform_gpu = data_gpu + UNIFORM_OFFSET.to_u64()
+    DekoSys.dkCmdBufBindUniformBuffers(cmdbuf, 4u32, 0u32, DkBufExtents {
+        addr: uniform_gpu,
+        size: 0x100u32,
+        pad: 0u32,
+    }, 1u32)
+    DekoSys.dkCmdBufDraw(cmdbuf, 4u32, 3u32, 1u32, 0u32, 0u32)
+    let cmds_render = DekoSys.dkCmdBufFinishList(cmdbuf)
+
+    let fence = std.ffi.MutPtr.from_raw<DkFence>(arena_base + OFF_FENCE)
+    Option.Some {
+        value: Presenter {
+            device: device,
+            queue: queue,
+            swapchain: swapchain,
+            image_mem: image_mem,
+            code_mem: code_mem,
+            upload_mem: upload_mem,
+            data_mem: data_mem,
+            cmdbuf: cmdbuf,
+            dyncmd: dyncmd,
+            fence: fence,
+            arena: arena,
+            upload_u32: upload_u32,
+            uniform_gpu: uniform_gpu,
+            cmds_bind0: cmds_bind0,
+            cmds_bind1: cmds_bind1,
+            cmds_render: cmds_render,
+            width: width,
+            height: height,
+            rendered_any: false,
+        },
+    }
+}
+
+pub fn Presenter.width(p: Presenter) -> u32 {
+    p.width
+}
+
+pub fn Presenter.height(p: Presenter) -> u32 {
+    p.height
+}
+
+/// Waits for the previous frame to finish, then copies pixels into the GPU staging buffer.
+/// Returns false (without uploading) when pixels is smaller than width * height.
+pub fn Presenter.begin_frame(mut p: Presenter, pixels: [u32]) -> bool needs { DekoSys, SwitchSys, std.Unsafe } {
+    if pixels.len() < p.width.to_u64() * p.height.to_u64() { return false }
+    if p.rendered_any {
+        let _ = DekoSys.dkFenceWait(p.fence, -1i64)
+    }
+    let _ = SwitchSys.wmemcpy(p.upload_u32, pixels)
+    true
+}
+
+/// Draws the uploaded framebuffer with the presenter shader, binding params, and presents.
+pub fn Presenter.present(mut p: Presenter, params: ShaderParams) needs { DekoSys, std.Unsafe } {
+    DekoSys.dkCmdBufClear(p.dyncmd)
+    DekoSys.dkCmdBufPushConstants(
+        p.dyncmd,
+        p.uniform_gpu,
+        0x100u32,
+        0u32,
+        16u32,
+        params,
+    )
+    let cmds_uniform = DekoSys.dkCmdBufFinishList(p.dyncmd)
+    let slot: i32 = DekoSys.dkQueueAcquireImage(p.queue, p.swapchain)
+    let bind_cmds: u64 = if slot == 0i32 { p.cmds_bind0 } else { p.cmds_bind1 }
+    DekoSys.dkQueueSubmitCommands(p.queue, bind_cmds)
+    DekoSys.dkQueueSubmitCommands(p.queue, cmds_uniform)
+    DekoSys.dkQueueSubmitCommands(p.queue, p.cmds_render)
+    DekoSys.dkQueueSignalFence(p.queue, p.fence, false)
+    DekoSys.dkQueuePresentImage(p.queue, p.swapchain, slot)
+    p.rendered_any = true
+}
+
+/// Uploads pixels and presents one frame in a single call.
+pub fn Presenter.render(mut p: Presenter, pixels: [u32], params: ShaderParams) needs { DekoSys, SwitchSys, std.Unsafe } {
+    if p.begin_frame(pixels) {
+        p.present(params)
+    }
+}
+
+/// Releases every GPU resource and the metadata arena. Safe to call once at shutdown.
+pub fn Presenter.shutdown(mut p: Presenter) needs { DekoSys, SwitchLibc, std.Unsafe } {
+    DekoSys.dkQueueWaitIdle(p.queue)
+    DekoSys.dkQueueDestroy(p.queue)
+    DekoSys.dkCmdBufDestroy(p.cmdbuf)
+    DekoSys.dkCmdBufDestroy(p.dyncmd)
+    DekoSys.dkMemBlockDestroy(p.upload_mem)
+    DekoSys.dkMemBlockDestroy(p.data_mem)
+    DekoSys.dkMemBlockDestroy(p.code_mem)
+    DekoSys.dkSwapchainDestroy(p.swapchain)
+    DekoSys.dkMemBlockDestroy(p.image_mem)
+    DekoSys.dkDeviceDestroy(p.device)
+    SwitchLibc.free(p.arena)
+    p.arena = std.ffi.MutPtr.null<u8>()
+    p.rendered_any = false
+}

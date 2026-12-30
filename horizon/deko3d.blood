@@ -1,0 +1,352 @@
+/// Direct deko3d bindings for native Switch GPU rendering. All objects are addressed through
+/// opaque byte storage or raw pointers; Blood owns the command stream and shader pipeline.
+namespace horizon
+
+// Opaque deko3d objects (DK_DECL_OPAQUE sizes from deko3d.h).
+@repr(C) @derive(Copy) pub struct DkFence { pub words: [u64; 8] }
+@repr(C) @derive(Copy) pub struct DkShader { pub words: [u64; 16] }
+@repr(C) @derive(Copy) pub struct DkImageLayout { pub words: [u64; 16] }
+@repr(C) @derive(Copy) pub struct DkImage { pub words: [u64; 16] }
+@repr(C) @derive(Copy) pub struct DkImageDescriptor { pub words: [u32; 8] }
+@repr(C) @derive(Copy) pub struct DkSamplerDescriptor { pub words: [u32; 8] }
+
+@repr(C) @derive(Copy)
+pub struct DkDeviceMaker {
+    pub user_data: std.ffi.MutPtr<u8>,
+    pub cb_debug: std.ffi.MutPtr<u8>,
+    pub cb_alloc: std.ffi.MutPtr<u8>,
+    pub cb_free: std.ffi.MutPtr<u8>,
+    pub flags: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkMemBlockMaker {
+    pub device: std.ffi.MutPtr<u8>,
+    pub size: u32,
+    pub flags: u32,
+    pub storage: std.ffi.MutPtr<u8>,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkCmdBufMaker {
+    pub device: std.ffi.MutPtr<u8>,
+    pub user_data: std.ffi.MutPtr<u8>,
+    pub cb_add_mem: std.ffi.MutPtr<u8>,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkQueueMaker {
+    pub device: std.ffi.MutPtr<u8>,
+    pub flags: u32,
+    pub command_memory_size: u32,
+    pub flush_threshold: u32,
+    pub per_warp_scratch_memory_size: u32,
+    pub max_concurrent_compute_jobs: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkShaderMaker {
+    pub code_mem: std.ffi.MutPtr<u8>,
+    pub control: std.ffi.MutPtr<u8>,
+    pub code_offset: u32,
+    pub program_id: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkImageLayoutMaker {
+    pub device: std.ffi.MutPtr<u8>,
+    pub type_: u32,
+    pub flags: u32,
+    pub format: u32,
+    pub ms_mode: u32,
+    pub dimensions: [u32; 3],
+    pub mip_levels: u32,
+    pub pitch_stride: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkImageView {
+    pub p_image: std.ffi.MutPtr<u8>,
+    pub type_: u32,
+    pub format: u32,
+    pub swizzle: [u32; 4],
+    pub ds_source: u32,
+    pub layer_offset: u16,
+    pub layer_count: u16,
+    pub mip_level_offset: u8,
+    pub mip_level_count: u8,
+    pub pad: [u8; 6],
+}
+
+@repr(C) @derive(Copy)
+pub struct DkSampler {
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    pub mip_filter: u32,
+    pub wrap_mode: [u32; 3],
+    pub lod_clamp_min: f32,
+    pub lod_clamp_max: f32,
+    pub lod_bias: f32,
+    pub lod_snap: f32,
+    pub compare_enable: u8,
+    pub pad: [u8; 3],
+    pub compare_op: u32,
+    pub border_color: [u32; 4],
+    pub max_anisotropy: f32,
+    pub reduction_mode: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkSwapchainMaker {
+    pub device: std.ffi.MutPtr<u8>,
+    pub native_window: std.ffi.MutPtr<u8>,
+    pub p_images: std.ffi.MutPtr<u8>,
+    pub num_images: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkScissor {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+@repr(C) @derive(Copy) pub struct DkRasterizerState { pub raw: u32 }
+@repr(C) @derive(Copy) pub struct DkColorState { pub raw: u32 }
+@repr(C) @derive(Copy) pub struct DkColorWriteState { pub masks: u32 }
+
+@repr(C) @derive(Copy)
+pub struct DkBufExtents {
+    pub addr: u64,
+    pub size: u32,
+    pub pad: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkCopyBuf {
+    pub addr: u64,
+    pub row_length: u32,
+    pub image_height: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkImageRect {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkClearColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkShaderPtrs {
+    pub vertex: std.ffi.MutPtr<u8>,
+    pub fragment: std.ffi.MutPtr<u8>,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkRenderTargets {
+    pub view: std.ffi.MutPtr<u8>,
+}
+
+@repr(C) @derive(Copy)
+pub struct DkResHandleBox {
+    pub handle: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct ShaderParams {
+    pub time: f32,
+    pub scanline: f32,
+    pub aberration: f32,
+    pub aspect: f32,
+}
+
+pub extern service DekoSys {
+    pub fn dkDeviceCreate(maker: DkDeviceMaker) -> std.ffi.MutPtr<u8> = "dkDeviceCreate"
+    pub fn dkDeviceDestroy(device: std.ffi.MutPtr<u8>) = "dkDeviceDestroy"
+    pub fn dkMemBlockCreate(maker: DkMemBlockMaker) -> std.ffi.MutPtr<u8> = "dkMemBlockCreate"
+    pub fn dkMemBlockDestroy(mem: std.ffi.MutPtr<u8>) = "dkMemBlockDestroy"
+    pub fn dkMemBlockGetCpuAddr(mem: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> = "dkMemBlockGetCpuAddr"
+    pub fn dkMemBlockGetGpuAddr(mem: std.ffi.MutPtr<u8>) -> u64 = "dkMemBlockGetGpuAddr"
+    pub fn dkMemBlockFlushCpuCache(mem: std.ffi.MutPtr<u8>, offset: u32, size: u32) -> u32 = "dkMemBlockFlushCpuCache"
+    pub fn dkSwapchainCreate(maker: DkSwapchainMaker) -> std.ffi.MutPtr<u8> = "dkSwapchainCreate"
+    pub fn dkSwapchainDestroy(swapchain: std.ffi.MutPtr<u8>) = "dkSwapchainDestroy"
+    pub fn dkImageLayoutInitialize(mut obj: DkImageLayout, maker: DkImageLayoutMaker) = "dkImageLayoutInitialize"
+    pub fn dkImageLayoutGetSize(layout: DkImageLayout) -> u64 = "dkImageLayoutGetSize"
+    pub fn dkImageLayoutGetAlignment(layout: DkImageLayout) -> u32 = "dkImageLayoutGetAlignment"
+    pub fn dkImageInitialize(
+        obj: std.ffi.MutPtr<DkImage>,
+        layout: DkImageLayout,
+        mem_block: std.ffi.MutPtr<u8>,
+        offset: u32,
+    ) = "dkImageInitialize"
+    pub fn dkImageDescriptorInitialize(
+        obj: std.ffi.MutPtr<DkImageDescriptor>,
+        view: std.ffi.MutPtr<DkImageView>,
+        uses_load_or_store: bool,
+        decay_ms: bool,
+    ) = "dkImageDescriptorInitialize"
+    pub fn dkSamplerDescriptorInitialize(
+        obj: std.ffi.MutPtr<DkSamplerDescriptor>,
+        sampler: DkSampler,
+    ) = "dkSamplerDescriptorInitialize"
+    pub fn dkShaderInitialize(obj: std.ffi.MutPtr<DkShader>, maker: DkShaderMaker) = "dkShaderInitialize"
+    pub fn dkCmdBufCreate(maker: DkCmdBufMaker) -> std.ffi.MutPtr<u8> = "dkCmdBufCreate"
+    pub fn dkCmdBufDestroy(cmdbuf: std.ffi.MutPtr<u8>) = "dkCmdBufDestroy"
+    pub fn dkCmdBufAddMemory(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        mem: std.ffi.MutPtr<u8>,
+        offset: u32,
+        size: u32,
+    ) = "dkCmdBufAddMemory"
+    pub fn dkCmdBufFinishList(cmdbuf: std.ffi.MutPtr<u8>) -> u64 = "dkCmdBufFinishList"
+    pub fn dkCmdBufClear(cmdbuf: std.ffi.MutPtr<u8>) = "dkCmdBufClear"
+    pub fn dkCmdBufBarrier(cmdbuf: std.ffi.MutPtr<u8>, mode: u32, invalidate_flags: u32) = "dkCmdBufBarrier"
+    pub fn dkCmdBufBindShaders(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        stage_mask: u32,
+        shaders: DkShaderPtrs,
+        num_shaders: u32,
+    ) = "dkCmdBufBindShaders"
+    pub fn dkCmdBufBindUniformBuffers(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        stage: u32,
+        first_id: u32,
+        buffers: DkBufExtents,
+        num_buffers: u32,
+    ) = "dkCmdBufBindUniformBuffers"
+    pub fn dkCmdBufBindTextures(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        stage: u32,
+        first_id: u32,
+        handles: DkResHandleBox,
+        num_handles: u32,
+    ) = "dkCmdBufBindTextures"
+    pub fn dkCmdBufBindImageDescriptorSet(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        set_addr: u64,
+        num_descriptors: u32,
+    ) = "dkCmdBufBindImageDescriptorSet"
+    pub fn dkCmdBufBindSamplerDescriptorSet(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        set_addr: u64,
+        num_descriptors: u32,
+    ) = "dkCmdBufBindSamplerDescriptorSet"
+    pub fn dkCmdBufBindRenderTargets(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        color_targets: DkRenderTargets,
+        num_color_targets: u32,
+        depth_target: Option<std.ffi.MutPtr<DkImageView>>,
+    ) = "dkCmdBufBindRenderTargets"
+    pub fn dkCmdBufBindRasterizerState(cmdbuf: std.ffi.MutPtr<u8>, state: DkRasterizerState) = "dkCmdBufBindRasterizerState"
+    pub fn dkCmdBufBindColorState(cmdbuf: std.ffi.MutPtr<u8>, state: DkColorState) = "dkCmdBufBindColorState"
+    pub fn dkCmdBufBindColorWriteState(cmdbuf: std.ffi.MutPtr<u8>, state: DkColorWriteState) = "dkCmdBufBindColorWriteState"
+    pub fn dkCmdBufSetViewports(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        first_id: u32,
+        viewports: DkViewport,
+        num_viewports: u32,
+    ) = "dkCmdBufSetViewports"
+    pub fn dkCmdBufSetScissors(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        first_id: u32,
+        scissors: DkScissor,
+        num_scissors: u32,
+    ) = "dkCmdBufSetScissors"
+    pub fn dkCmdBufClearColor(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        target_id: u32,
+        clear_mask: u32,
+        clear_data: DkClearColor,
+    ) = "dkCmdBufClearColor"
+    pub fn dkCmdBufPushData(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        addr: u64,
+        data: std.ffi.MutPtr<u8>,
+        size: u32,
+    ) = "dkCmdBufPushData"
+    pub fn dkCmdBufPushConstants(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        ubo_addr: u64,
+        ubo_size: u32,
+        offset: u32,
+        size: u32,
+        data: ShaderParams,
+    ) = "dkCmdBufPushConstants"
+    pub fn dkCmdBufCopyBufferToImage(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        src: DkCopyBuf,
+        dst_view: std.ffi.MutPtr<DkImageView>,
+        dst_rect: DkImageRect,
+        flags: u32,
+    ) = "dkCmdBufCopyBufferToImage"
+    pub fn dkCmdBufDraw(
+        cmdbuf: std.ffi.MutPtr<u8>,
+        prim: u32,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) = "dkCmdBufDraw"
+    pub fn dkQueueCreate(maker: DkQueueMaker) -> std.ffi.MutPtr<u8> = "dkQueueCreate"
+    pub fn dkQueueDestroy(queue: std.ffi.MutPtr<u8>) = "dkQueueDestroy"
+    pub fn dkQueueSubmitCommands(queue: std.ffi.MutPtr<u8>, cmds: u64) = "dkQueueSubmitCommands"
+    pub fn dkQueueFlush(queue: std.ffi.MutPtr<u8>) = "dkQueueFlush"
+    pub fn dkQueueWaitIdle(queue: std.ffi.MutPtr<u8>) = "dkQueueWaitIdle"
+    pub fn dkQueueAcquireImage(queue: std.ffi.MutPtr<u8>, swapchain: std.ffi.MutPtr<u8>) -> i32 = "dkQueueAcquireImage"
+    pub fn dkQueuePresentImage(queue: std.ffi.MutPtr<u8>, swapchain: std.ffi.MutPtr<u8>, image_slot: i32) = "dkQueuePresentImage"
+    pub fn dkQueueSignalFence(queue: std.ffi.MutPtr<u8>, fence: std.ffi.MutPtr<DkFence>, flush: bool) = "dkQueueSignalFence"
+    pub fn dkFenceWait(fence: std.ffi.MutPtr<DkFence>, timeout_ns: i64) -> i32 = "dkFenceWait"
+}
+
+test "Horizon ABI struct sizes match libnx and deko3d headers" {
+    assert std.mem.size_of<PadState>() == 56u64
+    assert std.mem.size_of<TouchState>() == 656u64
+    assert std.mem.size_of<AudioOutBuffer>() == 40u64
+    assert std.mem.size_of<DkDeviceMaker>() == 40u64
+    assert std.mem.size_of<DkMemBlockMaker>() == 24u64
+    assert std.mem.size_of<DkCmdBufMaker>() == 24u64
+    assert std.mem.size_of<DkQueueMaker>() == 32u64
+    assert std.mem.size_of<DkShaderMaker>() == 24u64
+    assert std.mem.size_of<DkImageLayoutMaker>() == 48u64
+    assert std.mem.size_of<DkImageView>() == 48u64
+    assert std.mem.size_of<DkSampler>() == 72u64
+    assert std.mem.size_of<DkSwapchainMaker>() == 32u64
+    assert std.mem.size_of<DkViewport>() == 24u64
+    assert std.mem.size_of<DkScissor>() == 16u64
+    assert std.mem.size_of<DkBufExtents>() == 16u64
+    assert std.mem.size_of<DkCopyBuf>() == 16u64
+    assert std.mem.size_of<DkImageRect>() == 24u64
+    assert std.mem.size_of<DkShader>() == 128u64
+    assert std.mem.size_of<DkImageLayout>() == 128u64
+    assert std.mem.size_of<DkImage>() == 128u64
+    assert std.mem.size_of<DkImageDescriptor>() == 32u64
+    assert std.mem.size_of<DkSamplerDescriptor>() == 32u64
+    assert std.mem.size_of<DkFence>() == 64u64
+    assert std.mem.size_of<ShaderParams>() == 16u64
+}

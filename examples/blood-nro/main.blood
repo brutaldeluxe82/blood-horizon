@@ -1,0 +1,1304 @@
+/// A Nintendo Switch homebrew graphics demo driven by Blood.
+/// Native Horizon executable: Blood owns the deko3d swapchain, shader pipeline, input loop and
+/// every pixel. The CPU renders the game into a shadow texture; the GPU samples it through a
+/// scanline/chromatic-aberration/vignette fragment shader each frame.
+namespace switchhello
+
+/// One projectile in the game loop, drawn by the Blood renderer.
+@repr(C) @derive(Copy)
+pub struct Shot {
+    x: i64,
+    y: i64,
+    age: i64,
+}
+
+/// One enemy target; `hit = -1` inactive, `0` alive, `> 0` explosion countdown.
+@repr(C) @derive(Copy)
+pub struct Enemy {
+    x: i64,
+    y: i64,
+    vx: i64,
+    kind: i64,
+    hit: i64,
+}
+
+priv struct Palette {
+    priv sky_top: horizon.Rgb,
+    priv sky_bottom: horizon.Rgb,
+    priv sun_top: horizon.Rgb,
+    priv sun_mid: horizon.Rgb,
+    priv sun_bottom: horizon.Rgb,
+    priv back: horizon.Rgb,
+    priv front: horizon.Rgb,
+    priv floor_top: horizon.Rgb,
+    priv floor_bottom: horizon.Rgb,
+    priv glow: horizon.Rgb,
+    priv grid_v: horizon.Rgb,
+    priv grid_h: horizon.Rgb,
+    priv accent: horizon.Rgb,
+}
+
+priv fn palette(theme: u64) -> Palette {
+    match theme {
+        1 => Palette {
+            sky_top: horizon.rgb(4, 16, 52),
+            sky_bottom: horizon.rgb(18, 120, 170),
+            sun_top: horizon.rgb(200, 255, 245),
+            sun_mid: horizon.rgb(90, 220, 255),
+            sun_bottom: horizon.rgb(30, 110, 255),
+            back: horizon.rgb(20, 48, 100),
+            front: horizon.rgb(8, 20, 48),
+            floor_top: horizon.rgb(10, 28, 54),
+            floor_bottom: horizon.rgb(2, 8, 20),
+            glow: horizon.rgb(90, 235, 255),
+            grid_v: horizon.rgb(50, 180, 230),
+            grid_h: horizon.rgb(70, 140, 220),
+            accent: horizon.rgb(140, 250, 255),
+        },
+        2 => Palette {
+            sky_top: horizon.rgb(32, 8, 14),
+            sky_bottom: horizon.rgb(170, 55, 24),
+            sun_top: horizon.rgb(255, 245, 180),
+            sun_mid: horizon.rgb(255, 140, 50),
+            sun_bottom: horizon.rgb(230, 40, 40),
+            back: horizon.rgb(90, 28, 26),
+            front: horizon.rgb(36, 10, 12),
+            floor_top: horizon.rgb(42, 12, 10),
+            floor_bottom: horizon.rgb(14, 4, 6),
+            glow: horizon.rgb(255, 150, 50),
+            grid_v: horizon.rgb(240, 140, 50),
+            grid_h: horizon.rgb(200, 60, 60),
+            accent: horizon.rgb(255, 200, 120),
+        },
+        _ => Palette {
+            sky_top: horizon.rgb(8, 6, 36),
+            sky_bottom: horizon.rgb(140, 34, 108),
+            sun_top: horizon.rgb(255, 230, 80),
+            sun_mid: horizon.rgb(255, 90, 160),
+            sun_bottom: horizon.rgb(255, 40, 210),
+            back: horizon.rgb(52, 20, 86),
+            front: horizon.rgb(18, 8, 38),
+            floor_top: horizon.rgb(22, 8, 48),
+            floor_bottom: horizon.rgb(6, 3, 18),
+            glow: horizon.rgb(255, 100, 200),
+            grid_v: horizon.rgb(46, 160, 210),
+            grid_h: horizon.rgb(150, 55, 190),
+            accent: horizon.rgb(120, 240, 255),
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn draw_enemy(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    enemy_x: i64,
+    enemy_y: i64,
+    kind: i64,
+    hit: i64,
+    frame: u64,
+) {
+    let unit_u = if height / 90 > 0 { height / 90 } else { 1 }
+    let u = unit_u.to_i64()
+
+    if hit > 0 {
+        let t = 8 - hit
+        let radius = u * (2 + t) / 2
+        let inner = radius / 2
+        let burst = horizon.rgba(255, 220, 90)
+        let core = horizon.rgba(255, 250, 235)
+        let cx = enemy_x
+        let cy = enemy_y
+        horizon.draw_line(mut pixels, stride_px, width, height, cx - inner, cy, cx - radius, cy, burst)
+        horizon.draw_line(mut pixels, stride_px, width, height, cx + inner, cy, cx + radius, cy, burst)
+        horizon.draw_line(mut pixels, stride_px, width, height, cx, cy - inner, cx, cy - radius, burst)
+        horizon.draw_line(mut pixels, stride_px, width, height, cx, cy + inner, cx, cy + radius, burst)
+        let diag_in = inner * 2 / 3
+        let diag_out = radius * 2 / 3
+        horizon.draw_line(mut pixels, stride_px, width, height, cx - diag_in, cy - diag_in, cx - diag_out, cy - diag_out, burst)
+        horizon.draw_line(mut pixels, stride_px, width, height, cx + diag_in, cy - diag_in, cx + diag_out, cy - diag_out, burst)
+        horizon.draw_line(mut pixels, stride_px, width, height, cx - diag_in, cy + diag_in, cx - diag_out, cy + diag_out, burst)
+        horizon.draw_line(mut pixels, stride_px, width, height, cx + diag_in, cy + diag_in, cx + diag_out, cy + diag_out, burst)
+        horizon.fill_circle(
+            mut pixels, stride_px, width, height,
+            cx, cy, if u / 2 > 0 { u / 2 } else { 1 }, core,
+        )
+        return
+    }
+
+    let enemy_color = if kind == 1 {
+        horizon.rgba(120, 255, 160)
+    } else if kind == 2 {
+        horizon.rgba(255, 225, 90)
+    } else {
+        horizon.rgba(255, 70, 150)
+    }
+    let light_color = horizon.rgba(255, 245, 255)
+    let dark_color = horizon.rgba(28, 12, 44)
+    let bob_seed = frame * 5 + enemy_x.to_u64() + kind.to_u64() * 97
+    let bob = (horizon.tri(bob_seed) / 128).to_i64() - 2
+    let cx = enemy_x
+    let cy = enemy_y + bob
+
+    if kind == 1 {
+        // diamond target
+        let dy1 = -(u * 2)
+        while dy1 <= u * 2 {
+            let ady = if dy1 < 0 { -dy1 } else { dy1 }
+            let half = (u * 2 - ady) * 3 / 2
+            if half > 0 {
+                horizon.fill_span(mut pixels, stride_px, width, height, cy + dy1, cx - half, cx + half + 1, enemy_color)
+                let inner = half * 2 / 3
+                if inner > 0 {
+                    horizon.fill_span(mut pixels, stride_px, width, height, cy + dy1, cx - inner, cx + inner + 1, light_color)
+                }
+            }
+            dy1 += 1
+        }
+        horizon.fill_span(mut pixels, stride_px, width, height, cy - 1, cx - u / 3, cx + u / 3 + 1, dark_color)
+        horizon.fill_span(mut pixels, stride_px, width, height, cy, cx - u / 3, cx + u / 3 + 1, dark_color)
+    } else if kind == 2 {
+        // glowing eye orb
+        horizon.fill_circle(mut pixels, stride_px, width, height, cx, cy, u * 2, enemy_color)
+        horizon.fill_circle(mut pixels, stride_px, width, height, cx, cy, u + u / 2, light_color)
+        horizon.fill_circle(mut pixels, stride_px, width, height, cx, cy, u / 2 + 1, dark_color)
+        horizon.fill_circle(mut pixels, stride_px, width, height, cx + u / 3, cy - u / 3, if u / 4 > 0 { u / 4 } else { 1 }, light_color)
+    } else {
+        // flying saucer
+        let dome_dy = -u
+        while dome_dy <= 0 {
+            let half = (dome_dy + u) * 2
+            if half > 0 {
+                horizon.fill_span(mut pixels, stride_px, width, height, cy + dome_dy, cx - half, cx + half + 1, light_color)
+            }
+            dome_dy += 1
+        }
+        let body_dy = 0
+        while body_dy <= u {
+            let half = if body_dy <= u / 2 {
+                u * 3
+            } else {
+                u * 3 - (body_dy - u / 2) * 2
+            }
+            if half > 0 {
+                horizon.fill_span(mut pixels, stride_px, width, height, cy + body_dy, cx - half, cx + half + 1, enemy_color)
+            }
+            body_dy += 1
+        }
+        let lx = cx - u * 2
+        while lx <= cx + u * 2 {
+            let light_on = ((frame / 8 + lx.to_u64()) & 1) != 0
+            let light = if light_on { horizon.rgba(255, 250, 180) } else { dark_color }
+            horizon.fill_span(mut pixels, stride_px, width, height, cy + u / 2, lx - 1, lx + 2, light)
+            lx += u
+        }
+        horizon.fill_span(mut pixels, stride_px, width, height, cy + u + 1, cx - u, cx + u + 1, enemy_color)
+    }
+}
+
+@overflow(wrap)
+priv fn draw_ship(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    ship_x: i64,
+    ship_y: i64,
+    tilt: i64,
+    frame: u64,
+    accent_color: u32,
+    glow_color: u32,
+) {
+    let unit_u = if height / 90 > 0 { height / 90 } else { 1 }
+    let u = unit_u.to_i64()
+    let body_color = horizon.rgba(250, 245, 255)
+    let window_color = horizon.rgba(24, 24, 52)
+    let flame_inner = horizon.rgba(255, 248, 190)
+    let outline = if u / 6 > 0 { u / 6 } else { 1 }
+
+    // engine flame behind the hull
+    let flame_len = u * 2 + (horizon.tri(frame * 11) * unit_u / 256).to_i64()
+    let fy = u * 3
+    while fy < u * 3 + flame_len {
+        let t = fy - u * 3
+        let half = (flame_len - t) * u / (flame_len * 2) + 1
+        let shift = -tilt * fy / 200
+        let cx = ship_x + shift
+        horizon.fill_span(mut pixels, stride_px, width, height, ship_y + fy, cx - half, cx + half + 1, glow_color)
+        let inner_half = if half > 1 { half / 2 } else { 0 }
+        if inner_half > 0 {
+            horizon.fill_span(mut pixels, stride_px, width, height, ship_y + fy, cx - inner_half, cx + inner_half + 1, flame_inner)
+        }
+        fy += 1
+    }
+
+    // hull: tapered nose, straight body, swept wings, engine nozzle
+    let dy = -(u * 3)
+    while dy <= u * 3 {
+        let half = if dy < -(u * 2) {
+            (dy + u * 3) / 2
+        } else if dy < u {
+            u
+        } else if dy < u * 2 {
+            u + (dy - u)
+        } else {
+            if u / 2 > 0 { u / 2 } else { 1 }
+        }
+        if half > 0 {
+            let shift = -tilt * dy / 200
+            let cx = ship_x + shift
+            let outer = half
+            horizon.fill_span(mut pixels, stride_px, width, height, ship_y + dy, cx - outer, cx + outer + 1, accent_color)
+            let inner = if dy < u * 2 { outer - outline } else { 0 }
+            if inner > 0 {
+                let inner_color = if dy < u { body_color } else { accent_color }
+                horizon.fill_span(mut pixels, stride_px, width, height, ship_y + dy, cx - inner, cx + inner + 1, inner_color)
+            }
+        }
+        dy += 1
+    }
+
+    // cockpit window
+    let wdy = -(u * 2) + u / 2
+    while wdy < -(u / 2) {
+        let whalf = if u / 4 > 0 { u / 4 } else { 1 }
+        let shift = -tilt * wdy / 200
+        let cx = ship_x + shift
+        horizon.fill_span(mut pixels, stride_px, width, height, ship_y + wdy, cx - whalf, cx + whalf + 1, window_color)
+        wdy += 1
+    }
+}
+
+@overflow(wrap)
+priv fn draw_hint(
+    mut pixels: [u32],
+    stride_px: u64,
+    width: u64,
+    height: u64,
+    at_x: u64,
+    at_y: u64,
+    scale: u64,
+    label: str,
+    active: bool,
+    active_color: u32,
+) -> u64 {
+    let color = if active { active_color } else { horizon.rgba(120, 114, 152) }
+    let shadow = if scale / 2 > 0 { scale / 2 } else { 1 }
+    horizon.draw_text(
+        mut pixels,
+        stride_px,
+        width,
+        height,
+        at_x + shadow,
+        at_y + shadow,
+        scale,
+        label,
+        horizon.rgba(8, 4, 18),
+    )
+    horizon.draw_text(
+        mut pixels,
+        stride_px,
+        width,
+        height,
+        at_x,
+        at_y,
+        scale,
+        label,
+        color,
+    )
+    at_x + horizon.text_width(label, scale) + 5 * scale
+}
+
+priv const FLAG_GRID: u64 = 1
+priv const FLAG_STARS: u64 = 2
+priv const FLAG_PAUSED: u64 = 4
+priv const FLAG_TOUCH: u64 = 8
+
+// ---------------------------------------------------------------------------
+// Frame renderer
+// ---------------------------------------------------------------------------
+
+/// Paints one 1280x720-style synthwave frame into the linear RGBA8888 framebuffer.
+/// `pixels` is the whole linear shadow buffer (`height * stride_px` u32 values).
+/// `buttons` is the held-button bitfield; `theme`/`flags`/`speed` come from the game loop.
+@overflow(wrap)
+pub fn render(
+    mut pixels: [u32],
+    shots: [Shot],
+    enemies: [Enemy],
+    width: u64,
+    height: u64,
+    stride_px: u64,
+    frame: u64,
+    buttons: u64,
+    stick_x: i64,
+    stick_y: i64,
+    ship_x: i64,
+    ship_y: i64,
+    ship_tilt: i64,
+    score: u64,
+    theme: u64,
+    flags: u64,
+    speed: u64,
+) {
+    if width < 100 || height < 80 || stride_px < width { return }
+    if pixels.len() < height * stride_px { return }
+
+    let horizon_y = height * 58 / 100
+    if horizon_y < 40 || horizon_y >= height { return }
+
+    let p = palette(theme)
+    let back_color = horizon.rgba(p.back.r, p.back.g, p.back.b)
+    let front_color = horizon.rgba(p.front.r, p.front.g, p.front.b)
+    let glow_color = horizon.rgba(p.glow.r, p.glow.g, p.glow.b)
+    let grid_v_color = horizon.rgba(p.grid_v.r, p.grid_v.g, p.grid_v.b)
+    let grid_h_color = horizon.rgba(p.grid_h.r, p.grid_h.g, p.grid_h.b)
+    let accent_color = horizon.rgba(p.accent.r, p.accent.g, p.accent.b)
+    let shadow_color = horizon.rgba(8, 4, 18)
+    let muted_color = horizon.rgba(120, 114, 152)
+    let sx = stick_x
+    let sy = stick_y
+
+    // ---- animated sky gradient -------------------------------------------
+    let y: u64 = 0
+    while y < horizon_y {
+        let v = y * 255 / horizon_y
+        let c = horizon.mix(p.sky_top, p.sky_bottom, v)
+        let pulse = horizon.tri(y * 2 + frame * 3) / 24
+        let color = horizon.rgba(c.r + pulse, c.g + pulse / 3, c.b + pulse)
+        let row = y * stride_px
+        let x: u64 = 0
+        while x < width {
+            pixels[row + x] = color
+            x += 1
+        }
+        y += 1
+    }
+
+    // ---- twinkling stars -------------------------------------------------
+    if (flags & FLAG_STARS) != 0 {
+        let star: u64 = 0
+        let sky_span = horizon_y - horizon_y / 5
+        while star < 70 {
+            let sx = (star * 977 + 53) % width
+            let sy = (star * 613 + 17) % sky_span
+            if (frame / 6 + star) % 7 != 0 {
+                let bright = if (frame / 6 + star) % 5 == 0 { 255 } else { 165 }
+                let color = horizon.rgba(bright, bright, 240)
+                let row = sy * stride_px
+                pixels[row + sx] = color
+                if sx + 1 < width { pixels[row + sx + 1] = color }
+                if sy + 1 < horizon_y {
+                    let row2 = (sy + 1) * stride_px
+                    pixels[row2 + sx] = color
+                    if sx + 1 < width { pixels[row2 + sx + 1] = color }
+                }
+            }
+            star += 1
+        }
+    }
+
+    // ---- bobbing striped sun --------------------------------------------
+    let radius = height * 17 / 100
+    let base_cy = horizon_y - height * 8 / 100
+    let bob_amp = height / 24
+    let cy = base_cy - bob_amp / 2 + horizon.tri(frame * 2) * bob_amp / 512
+    let sway_amp = width / 24
+    let cx = width / 2 - sway_amp / 2 + horizon.tri(frame * 3 + 200) * sway_amp / 512
+
+    let sun_top = cy - radius
+    let sun_bottom = cy + radius + 1
+    let row_y0 = if sun_top > 0 { sun_top } else { 0 }
+    let row_y1 = if sun_bottom < horizon_y { sun_bottom } else { horizon_y }
+    let sun_y = row_y0
+    while sun_y < row_y1 {
+        let offset_y = sun_y - sun_top
+        let gap = 5 + offset_y * 8 / (2 * radius)
+        if (sun_y + frame / 4) % 28 >= gap {
+            let t = offset_y * 255 / (2 * radius)
+            let sc = if t < 128 {
+                horizon.mix(p.sun_top, p.sun_mid, t * 2)
+            } else {
+                horizon.mix(p.sun_mid, p.sun_bottom, (t - 128) * 2)
+            }
+            let color = horizon.rgba(sc.r, sc.g, sc.b)
+            let dy = if sun_y > cy { sun_y - cy } else { cy - sun_y }
+            let span = horizon.isqrt(radius * radius - dy * dy)
+            let x0 = cx - span
+            let x1 = cx + span + 1
+            let row = sun_y * stride_px
+            let sx = x0
+            while sx < x1 {
+                if sx < width {
+                    pixels[row + sx] = color
+                }
+                sx += 1
+            }
+        }
+        sun_y += 1
+    }
+
+    // ---- layered mountain silhouettes -----------------------------------
+    let mx: u64 = 0
+    while mx < width {
+        let back_h = height / 32 + horizon.tri(mx * 5 + 77) * height / 18 / 512
+        let back_top = if horizon_y > back_h { horizon_y - back_h } else { 0 }
+        let by = back_top
+        while by < horizon_y {
+            pixels[by * stride_px + mx] = back_color
+            by += 1
+        }
+        let front_h = height / 44 + horizon.tri(mx * 9 + 301) * height / 28 / 512
+        let front_top = if horizon_y > front_h { horizon_y - front_h } else { 0 }
+        let fy = front_top
+        while fy < horizon_y {
+            pixels[fy * stride_px + mx] = front_color
+            fy += 1
+        }
+        mx += 1
+    }
+
+    // ---- dark perspective floor -----------------------------------------
+    let floor_h = height - horizon_y
+    let fy: u64 = horizon_y
+    while fy < height {
+        let v = (fy - horizon_y) * 255 / floor_h
+        let c = horizon.mix(p.floor_top, p.floor_bottom, v)
+        let color = horizon.rgba(c.r, c.g, c.b)
+        let row = fy * stride_px
+        let x: u64 = 0
+        while x < width {
+            pixels[row + x] = color
+            x += 1
+        }
+        fy += 1
+    }
+
+    // horizon_y glow
+    let glow_row = horizon_y * stride_px
+    let hx: u64 = 0
+    while hx < width {
+        pixels[glow_row + hx] = glow_color
+        hx += 1
+    }
+
+    // ---- optional perspective grid --------------------------------------
+    if (flags & FLAG_GRID) != 0 {
+        let k: u64 = 0
+        while k <= 12 {
+            let bottom_x = k * (width - 1) / 12
+            horizon.draw_line(
+                mut pixels,
+                stride_px,
+                width,
+                height,
+                cx.to_i64(),
+                horizon_y.to_i64(),
+                bottom_x.to_i64(),
+                (height - 1).to_i64(),
+                grid_v_color,
+            )
+            k += 1
+        }
+
+        let hk: u64 = 1
+        while hk <= 9 {
+            let d = hk * hk * floor_h / 100
+            let gy = horizon_y + d
+            if gy < height {
+                let row = gy * stride_px
+                let x: u64 = 0
+                while x < width {
+                    pixels[row + x] = grid_h_color
+                    x += 1
+                }
+            }
+            hk += 1
+        }
+    }
+
+    // ---- enemies ---------------------------------------------------------
+    let ei: u64 = 0
+    while ei < enemies.len() {
+        let enemy = enemies[ei]
+        if enemy.hit >= 0 {
+            draw_enemy(
+                mut pixels, stride_px, width, height,
+                enemy.x, enemy.y, enemy.kind, enemy.hit, frame,
+            )
+        }
+        ei += 1
+    }
+
+    // ---- ship shots ------------------------------------------------------
+    let bullet_scale = if height / 360 > 0 { height / 360 } else { 1 }
+    let bs = bullet_scale.to_i64()
+    let si: u64 = 0
+    while si < shots.len() {
+        let shot = shots[si]
+        if shot.age >= 0 {
+            let bx = shot.x
+            let by = shot.y
+            let trail = (8 + if shot.age < 10 { shot.age } else { 10 }) * bs
+            let tail_y = by
+            while tail_y < by + trail {
+                horizon.fill_span(
+                    mut pixels, stride_px, width, height,
+                    tail_y, bx - bs, bx + bs + 1, accent_color,
+                )
+                tail_y += 1
+            }
+            let core_half = if bs > 1 { bs / 2 } else { 1 }
+            let head_y = by - bs * 2
+            while head_y <= by + bs {
+                horizon.fill_span(
+                    mut pixels, stride_px, width, height,
+                    head_y, bx - core_half, bx + core_half + 1,
+                    horizon.rgba(255, 255, 255),
+                )
+                head_y += 1
+            }
+        }
+        si += 1
+    }
+
+    // ---- interactive ship (left stick / D-pad / touch in C) --------------
+    draw_ship(
+        mut pixels, stride_px, width, height,
+        ship_x, ship_y, ship_tilt, frame, accent_color, glow_color,
+    )
+
+    // ---- title and quit hint --------------------------------------------
+    let title = "BLOOD ON SWITCH"
+    let title_scale = if height / 180 > 0 { height / 180 } else { 1 }
+    let title_x = (width - horizon.text_width(title, title_scale)) / 2
+    let title_y = height / 16
+    let shadow = if title_scale / 2 > 0 { title_scale / 2 } else { 1 }
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        title_x + shadow, title_y + shadow, title_scale, title, shadow_color,
+    )
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        title_x, title_y, title_scale, title, horizon.rgba(255, 240, 255),
+    )
+
+    if (flags & FLAG_PAUSED) != 0 {
+        let paused = "PAUSED"
+        let paused_scale = if height / 360 > 0 { height / 360 } else { 1 }
+        let paused_x = (width - horizon.text_width(paused, paused_scale)) / 2
+        let paused_y = title_y + 10 * title_scale
+        horizon.draw_text(
+            mut pixels, stride_px, width, height,
+            paused_x + paused_scale, paused_y + paused_scale,
+            paused_scale, paused, shadow_color,
+        )
+        horizon.draw_text(
+            mut pixels, stride_px, width, height,
+            paused_x, paused_y, paused_scale, paused, accent_color,
+        )
+    }
+
+    let prompt = "+ TO QUIT"
+    let prompt_scale = if height / 240 > 0 { height / 240 } else { 1 }
+    let prompt_w = horizon.text_width(prompt, prompt_scale)
+    let prompt_x = width - width / 24 - prompt_w
+    let prompt_y = height - height / 12
+    let pshadow = if prompt_scale / 2 > 0 { prompt_scale / 2 } else { 1 }
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        prompt_x + pshadow, prompt_y + pshadow, prompt_scale, prompt, shadow_color,
+    )
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        prompt_x, prompt_y, prompt_scale, prompt, accent_color,
+    )
+
+    // ---- controls HUD ----------------------------------------------------
+    let hs = if height / 360 > 0 { height / 360 } else { 1 }
+    let hud_y = height - height / 4
+    let hud_x = width / 48
+
+    // score counter, top-left
+    let score_x = hud_x
+    let score_y = height / 16
+    let score_off = if hs / 2 > 0 { hs / 2 } else { 1 }
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        score_x + score_off, score_y + score_off, hs, "SCORE", shadow_color,
+    )
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        score_x, score_y, hs, "SCORE", muted_color,
+    )
+    let score_digits_x = score_x + horizon.text_width("SCORE", hs) + 3 * hs
+    let _ = horizon.draw_unsigned6(
+        mut pixels, stride_px, width, height,
+        score_digits_x + score_off, score_y + score_off, hs, score, shadow_color,
+    )
+    let _ = horizon.draw_unsigned6(
+        mut pixels, stride_px, width, height,
+        score_digits_x, score_y, hs, score, accent_color,
+    )
+
+    let x = draw_hint(
+        mut pixels, stride_px, width, height, hud_x, hud_y, hs,
+        "A FIRE", (buttons & horizon.BUTTON_A) != 0, accent_color,
+    )
+    let x = draw_hint(
+        mut pixels, stride_px, width, height, x, hud_y, hs,
+        "B GRID", (buttons & horizon.BUTTON_B) != 0, accent_color,
+    )
+    let x = draw_hint(
+        mut pixels, stride_px, width, height, x, hud_y, hs,
+        "X STARS", (buttons & horizon.BUTTON_X) != 0, accent_color,
+    )
+    let _ = draw_hint(
+        mut pixels, stride_px, width, height, x, hud_y, hs,
+        "Y PAUSE", (buttons & horizon.BUTTON_Y) != 0, accent_color,
+    )
+
+    let hud_y2 = hud_y + 11 * hs
+    let x2 = draw_hint(
+        mut pixels, stride_px, width, height, hud_x, hud_y2, hs,
+        "L/R THEME", (buttons & (horizon.BUTTON_L | horizon.BUTTON_R)) != 0, accent_color,
+    )
+    let x2 = draw_hint(
+        mut pixels, stride_px, width, height, x2, hud_y2, hs,
+        "ZL/ZR SPEED", (buttons & (horizon.BUTTON_ZL | horizon.BUTTON_ZR)) != 0, accent_color,
+    )
+    let _ = draw_hint(
+        mut pixels, stride_px, width, height, x2, hud_y2, hs,
+        "MINUS RESET", (buttons & horizon.BUTTON_MINUS) != 0, accent_color,
+    )
+
+    let hud_y_touch = hud_y + 22 * hs
+    let _ = draw_hint(
+        mut pixels, stride_px, width, height, hud_x, hud_y_touch, hs,
+        "TOUCH MOVE  TAP FIRE", (flags & FLAG_TOUCH) != 0, accent_color,
+    )
+
+    let hud_y3 = hud_y + 33 * hs
+    let off = if hs / 2 > 0 { hs / 2 } else { 1 }
+    let sx3 = hud_x
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        sx3 + off, hud_y3 + off, hs, "LX", shadow_color,
+    )
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        sx3, hud_y3, hs, "LX", muted_color,
+    )
+    let sx3 = sx3 + horizon.text_width("LX", hs) + 3 * hs
+    let _ = horizon.draw_signed5(
+        mut pixels, stride_px, width, height,
+        sx3 + off, hud_y3 + off, hs, sx, shadow_color,
+    )
+    let sx3 = horizon.draw_signed5(
+        mut pixels, stride_px, width, height,
+        sx3, hud_y3, hs, sx, accent_color,
+    )
+    let sx3 = sx3 + 5 * hs
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        sx3 + off, hud_y3 + off, hs, "LY", shadow_color,
+    )
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        sx3, hud_y3, hs, "LY", muted_color,
+    )
+    let sx3 = sx3 + horizon.text_width("LY", hs) + 3 * hs
+    let _ = horizon.draw_signed5(
+        mut pixels, stride_px, width, height,
+        sx3 + off, hud_y3 + off, hs, sy, shadow_color,
+    )
+    let sx3 = horizon.draw_signed5(
+        mut pixels, stride_px, width, height,
+        sx3, hud_y3, hs, sy, accent_color,
+    )
+    let sx3 = sx3 + 5 * hs
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        sx3 + off, hud_y3 + off, hs, "SPEED", shadow_color,
+    )
+    horizon.draw_text(
+        mut pixels, stride_px, width, height,
+        sx3, hud_y3, hs, "SPEED", muted_color,
+    )
+    let sx3 = sx3 + horizon.text_width("SPEED", hs) + 3 * hs
+    let speed_ch = 48 + speed.to_u8()
+    horizon.draw_glyph(
+        mut pixels, stride_px, width, height,
+        sx3 + off, hud_y3 + off, hs, speed_ch, shadow_color,
+    )
+    horizon.draw_glyph(
+        mut pixels, stride_px, width, height,
+        sx3, hud_y3, hs, speed_ch, accent_color,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "render draws a frame and themes change the sky" {
+    let w: u64 = 320
+    let h: u64 = 180
+    let shots: [Shot; 1] = [Shot { x: 0, y: 0, age: -1 }]
+    let enemies: [Enemy; 1] = [Enemy { x: 0, y: 0, vx: 0, kind: 0, hit: -1 }]
+    let pixels: Vec<u32> = Vec.filled(w * h, 0u32)
+    let view = pixels.items.slice_mut(0, w * h)
+    render(mut view, shots, enemies, w, h, w, 0, 0, 0, 0, 160, 120, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    assert pixels[0] != 0
+    assert pixels[(h - 1) * w] != 0
+    let synth_top = pixels[0]
+
+    let pixels2: Vec<u32> = Vec.filled(w * h, 0u32)
+    let view2 = pixels2.items.slice_mut(0, w * h)
+    render(mut view2, shots, enemies, w, h, w, 0, 0, 0, 0, 160, 120, 0, 0, 1, FLAG_GRID | FLAG_STARS, 1)
+    assert pixels2[0] != synth_top
+}
+
+test "ship position changes the frame" {
+    let w: u64 = 320
+    let h: u64 = 180
+    let shots: [Shot; 1] = [Shot { x: 0, y: 0, age: -1 }]
+    let enemies: [Enemy; 1] = [Enemy { x: 0, y: 0, vx: 0, kind: 0, hit: -1 }]
+    let left: Vec<u32> = Vec.filled(w * h, 0u32)
+    let lv = left.items.slice_mut(0, w * h)
+    render(mut lv, shots, enemies, w, h, w, 0, 0, 0, 0, 110, 120, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let right: Vec<u32> = Vec.filled(w * h, 0u32)
+    let rv = right.items.slice_mut(0, w * h)
+    render(mut rv, shots, enemies, w, h, w, 0, 0, 0, 0, 220, 100, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let diff = 0u64
+    for i in 0..left.len() {
+        if left[i] != right[i] { diff += 1 }
+    }
+    assert diff > 50
+}
+
+test "active shot is drawn" {
+    let w: u64 = 320
+    let h: u64 = 180
+    let empty: [Shot; 1] = [Shot { x: 0, y: 0, age: -1 }]
+    let flying: [Shot; 1] = [Shot { x: 160, y: 70, age: 3 }]
+    let enemies: [Enemy; 1] = [Enemy { x: 0, y: 0, vx: 0, kind: 0, hit: -1 }]
+    let a: Vec<u32> = Vec.filled(w * h, 0u32)
+    let av = a.items.slice_mut(0, w * h)
+    render(mut av, empty, enemies, w, h, w, 0, 0, 0, 0, 160, 130, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let b: Vec<u32> = Vec.filled(w * h, 0u32)
+    let bv = b.items.slice_mut(0, w * h)
+    render(mut bv, flying, enemies, w, h, w, 0, 0, 0, 0, 160, 130, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let diff = 0u64
+    for i in 0..a.len() {
+        if a[i] != b[i] { diff += 1 }
+    }
+    assert diff > 20
+}
+
+test "active enemy and explosion are drawn" {
+    let w: u64 = 320
+    let h: u64 = 180
+    let shots: [Shot; 1] = [Shot { x: 0, y: 0, age: -1 }]
+    let empty: [Enemy; 1] = [Enemy { x: 0, y: 0, vx: 0, kind: 0, hit: -1 }]
+    let saucer: [Enemy; 1] = [Enemy { x: 160, y: 80, vx: 2, kind: 0, hit: 0 }]
+    let boom: [Enemy; 1] = [Enemy { x: 160, y: 80, vx: 0, kind: 0, hit: 4 }]
+    let a: Vec<u32> = Vec.filled(w * h, 0u32)
+    let av = a.items.slice_mut(0, w * h)
+    render(mut av, shots, empty, w, h, w, 0, 0, 0, 0, 160, 140, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let b: Vec<u32> = Vec.filled(w * h, 0u32)
+    let bv = b.items.slice_mut(0, w * h)
+    render(mut bv, shots, saucer, w, h, w, 0, 0, 0, 0, 160, 140, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let diff1 = 0u64
+    for i in 0..a.len() {
+        if a[i] != b[i] { diff1 += 1 }
+    }
+    assert diff1 > 30
+
+    let c: Vec<u32> = Vec.filled(w * h, 0u32)
+    let cv = c.items.slice_mut(0, w * h)
+    render(mut cv, shots, boom, w, h, w, 0, 0, 0, 0, 160, 140, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let diff2 = 0u64
+    for i in 0..a.len() {
+        if a[i] != c[i] { diff2 += 1 }
+    }
+    assert diff2 > 20
+}
+
+test "score counter draws digits" {
+    let w: u64 = 320
+    let h: u64 = 180
+    let shots: [Shot; 1] = [Shot { x: 0, y: 0, age: -1 }]
+    let enemies: [Enemy; 1] = [Enemy { x: 0, y: 0, vx: 0, kind: 0, hit: -1 }]
+    let a: Vec<u32> = Vec.filled(w * h, 0u32)
+    let av = a.items.slice_mut(0, w * h)
+    render(mut av, shots, enemies, w, h, w, 0, 0, 0, 0, 160, 120, 0, 0, 0, FLAG_GRID | FLAG_STARS, 1)
+    let b: Vec<u32> = Vec.filled(w * h, 0u32)
+    let bv = b.items.slice_mut(0, w * h)
+    render(mut bv, shots, enemies, w, h, w, 0, 0, 0, 0, 160, 120, 0, 1250, 0, FLAG_GRID | FLAG_STARS, 1)
+    let diff = 0u64
+    for i in 0..a.len() {
+        if a[i] != b[i] { diff += 1 }
+    }
+    assert diff > 10
+}
+
+// ---------------------------------------------------------------------------
+// Native Horizon game loop (formerly csrc/boot.c and csrc/linux_compat.c)
+// ---------------------------------------------------------------------------
+
+priv const FB_WIDTH_U: u64 = 1280
+priv const FB_HEIGHT_U: u64 = 720
+priv const FB_WIDTH_I: i64 = 1280
+priv const FB_HEIGHT_I: i64 = 720
+priv const SHIP_MIN_X_I: i64 = 48
+priv const SHIP_MAX_X_I: i64 = 1232
+priv const SHIP_MIN_Y_I: i64 = 64
+priv const SHIP_MAX_Y_I: i64 = 489
+priv const SHOT_COUNT_U: u64 = 12
+priv const SHOT_SPEED_I: i64 = 12
+priv const SHOT_MAX_AGE_I: i64 = 70
+priv const FIRE_COOLDOWN_I: i64 = 8
+priv const ENEMY_COUNT_U: u64 = 8
+priv const ENEMY_RADIUS_I: i64 = 30
+priv const ENEMY_HIT_FRAMES_I: i64 = 8
+priv const ENEMY_SPAWN_DELAY_I: i64 = 46
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn fire_shot(mut shots: [Shot], x: i64, y: i64) -> bool {
+    let i: u64 = 0
+    while i < SHOT_COUNT_U {
+        if shots[i].age < 0 {
+            shots[i].x = x
+            shots[i].y = y
+            shots[i].age = 0
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn spawn_enemy(mut enemies: [Enemy], mut sequence: i64, mut rng: u64) -> bool {
+    let i: u64 = 0
+    while i < ENEMY_COUNT_U {
+        if enemies[i].hit < 0 {
+            let r = rng_next(mut rng)
+            let kind = sequence % 3i64
+            enemies[i].x = 140i64 + (r % (FB_WIDTH_U - 280u64)).to_i64()
+            enemies[i].y = 100i64 + ((r >> 16u64) % 80u64).to_i64()
+            enemies[i].vx = if ((r >> 32u64) & 1u64) != 0u64 { 2i64 } else { -2i64 }
+            enemies[i].kind = kind
+            enemies[i].hit = 0i64
+            sequence += 1i64
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn audio_pan_x(x: i64) -> i32 {
+    let half: i64 = FB_WIDTH_I / 2i64
+    horizon.clamp_i64(((x - half) * 64i64) / half, -64i64, 64i64).to_i32()
+}
+
+// Game-owned save location and record helpers on top of the library save API.
+priv const SAVE_DIR: str = "sdmc:/switch/blood-hello"
+priv const SAVE_FILE: str = "sdmc:/switch/blood-hello/highscore.bin"
+
+priv fn load_high_score() -> u64 needs { std.sys.Fs } {
+    horizon.read_save_u64(SAVE_FILE)
+}
+
+priv fn save_high_score(score: u64) -> bool needs { std.sys.Fs, horizon.SwitchFs } {
+    horizon.write_save_u64(SAVE_DIR, SAVE_FILE, score)
+}
+
+fn run_game() -> u8 needs { horizon.SwitchSys, horizon.SwitchLibc, horizon.DekoSys, horizon.SwitchAudio, horizon.SwitchFs, horizon.SwitchNet, std.Unsafe, std.sys.Fs, std.sys.Net } {
+    if !horizon.mount_romfs() { return 1u8 }
+    let vsh_bytes: Vec<u8> = horizon.read_romfs("romfs:/shaders/game_vsh.dksh") ?? return 2u8
+    let fsh_bytes: Vec<u8> = horizon.read_romfs("romfs:/shaders/game_fsh.dksh") ?? return 3u8
+    if vsh_bytes.len() == 0u64 || fsh_bytes.len() == 0u64
+        || vsh_bytes.len() > 0x8000u64 || fsh_bytes.len() > 0x8000u64
+    {
+        return 4u8
+    };
+    horizon.unmount_romfs()
+    let saved_high_score: u64 = load_high_score()
+    let high_score: u64 = saved_high_score
+
+    let Option.Some(presenter) = horizon.Presenter.new_with_shaders(
+        FB_WIDTH_U.to_u32(),
+        FB_HEIGHT_U.to_u32(),
+        vsh_bytes.view_of(),
+        fsh_bytes.view_of(),
+    ) else { return 4u8 }
+
+    let input_state = horizon.InputState.new()
+    horizon.applet_begin()
+
+    let audio = horizon.AudioEngine.new()
+    let _ = audio.start()
+
+    let net_started: bool = horizon.net_start()
+    let net_fd: std.os.Fd = if net_started {
+        match (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(horizon.WIRELESS_PORT))) {
+            .Ok(fd) => fd,
+            .Err(_) => std.os.from_raw(-1i32),
+        }
+    } else {
+        std.os.from_raw(-1i32)
+    }
+    let net_bound: bool = net_fd.borrow().raw_fd() >= 0i32
+    let net_cfg_ok: bool = net_bound && horizon.configure_socket(net_fd)
+    let net_ok: bool = net_cfg_ok
+    let net_stage: u8 = if !net_started { 1u8 } else if !net_bound { 2u8 } else if !net_cfg_ok { 3u8 } else { 0u8 }
+    let scan_base: u32 = if net_ok { horizon.local_scan_base() } else { 0u32 }
+    let scan_cursor: u32 = 1u32
+    let net_dst: std.sys.SocketAddr = std.sys.SocketAddr.v4(
+        std.sys.Ipv4Addr.from_bits(0xFFFFFFFFu32),
+        horizon.WIRELESS_PORT,
+    )
+    let self_id: u32 = horizon.local_peer_id()
+    let peer: horizon.PeerState = horizon.PeerState.empty()
+    let net_tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let net_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    let frame: u64 = 0u64
+    let theme: u64 = 0u64
+    let flags: u64 = FLAG_GRID | FLAG_STARS
+    let speed: u64 = 1u64
+    let score: u64 = 0u64
+    let rng: u64 = 0x243F6A8885A308D3u64
+    let enemy_seq: i64 = 0i64
+    let spawn_timer: i64 = 24i64
+    let ship_x: i64 = FB_WIDTH_I / 2i64
+    let ship_y: i64 = FB_HEIGHT_I * 63i64 / 100i64
+    let ship_tilt: i64 = 0i64
+    let fire_cd: i64 = 0i64
+    let idle_ping: u64 = 0u64
+
+    let shots: [Shot; 12] = [Shot { x: 0i64, y: 0i64, age: -1i64 }; 12]
+    let enemies: [Enemy; 8] = [Enemy { x: 0i64, y: 0i64, vx: 0i64, kind: 0i64, hit: -1i64 }; 8]
+    let shadow: Vec<u32> = Vec.filled(FB_WIDTH_U * FB_HEIGHT_U, 0u32)
+
+    while horizon.applet_loop() {
+        let input = input_state.poll()
+        audio.pump()
+        let down: u64 = input.pressed
+        if (down & horizon.BUTTON_PLUS) != 0u64 { break }
+
+        if (down & horizon.BUTTON_L) != 0u64 {
+            theme = (theme + 2u64) % 3u64
+            audio.play_blip(660u32, 0i32)
+        }
+        if (down & horizon.BUTTON_R) != 0u64 {
+            theme = (theme + 1u64) % 3u64
+            audio.play_blip(880u32, 0i32)
+        }
+        if (down & horizon.BUTTON_B) != 0u64 {
+            flags ^= FLAG_GRID
+            audio.play_blip(520u32, 0i32)
+        }
+        if (down & horizon.BUTTON_X) != 0u64 {
+            flags ^= FLAG_STARS
+            audio.play_blip(740u32, 0i32)
+        }
+        if (down & horizon.BUTTON_Y) != 0u64 {
+            flags ^= FLAG_PAUSED
+            audio.play_pause()
+        }
+        if (down & horizon.BUTTON_ZL) != 0u64 {
+            if speed > 1u64 { speed -= 1u64 }
+            audio.play_blip(330u32, 0i32)
+        }
+        if (down & horizon.BUTTON_ZR) != 0u64 {
+            if speed < 4u64 { speed += 1u64 }
+            audio.play_blip(440u32, 0i32)
+        }
+        if (down & horizon.BUTTON_MINUS) != 0u64 {
+            audio.play_reset()
+            theme = 0u64
+            flags = FLAG_GRID | FLAG_STARS
+            speed = 1u64
+            score = 0u64
+            fire_cd = 0i64
+            spawn_timer = 24i64
+            enemy_seq = 0i64
+            let i: u64 = 0
+            while i < SHOT_COUNT_U {
+                shots[i].age = -1i64
+                i += 1u64
+            }
+            let j: u64 = 0
+            while j < ENEMY_COUNT_U {
+                enemies[j].hit = -1i64
+                j += 1u64
+            }
+        }
+
+        let held: u64 = input.buttons
+        let stick_x: i64 = input.stick_l_x
+        let stick_y: i64 = input.stick_l_y
+        let touching: bool = input.touching
+        let touch_x: u32 = input.touch_x
+        let touch_y: u32 = input.touch_y
+        let touch_started: bool = input.touch_started
+
+        let paused: bool = (flags & FLAG_PAUSED) != 0u64
+        idle_ping += 1u64
+        if !paused && (idle_ping % 30u64) == 0u64 {
+            horizon.applet_report_active()
+        }
+        if !paused {
+            if fire_cd > 0i64 { fire_cd -= 1i64 }
+
+            let i: u64 = 0
+            while i < SHOT_COUNT_U {
+                if shots[i].age >= 0i64 {
+                    shots[i].y -= SHOT_SPEED_I
+                    shots[i].age += 1i64
+                    if shots[i].age > SHOT_MAX_AGE_I || shots[i].y < -16i64 {
+                        shots[i].age = -1i64
+                    }
+                }
+                i += 1u64
+            }
+
+            let j: u64 = 0
+            while j < ENEMY_COUNT_U {
+                if enemies[j].hit > 0i64 {
+                    enemies[j].hit -= 1i64
+                    if enemies[j].hit == 0i64 { enemies[j].hit = -1i64 }
+                } else if enemies[j].hit == 0i64 {
+                    enemies[j].x += enemies[j].vx
+                    if enemies[j].x < 80i64 {
+                        enemies[j].x = 80i64
+                        enemies[j].vx = -enemies[j].vx
+                    } else if enemies[j].x > FB_WIDTH_I - 80i64 {
+                        enemies[j].x = FB_WIDTH_I - 80i64
+                        enemies[j].vx = -enemies[j].vx
+                    }
+                    enemies[j].y += 1i64
+                    if enemies[j].y > SHIP_MAX_Y_I + 20i64 { enemies[j].hit = -1i64 }
+                }
+                j += 1u64
+            }
+
+            if spawn_timer > 0i64 { spawn_timer -= 1i64 }
+            if spawn_timer <= 0i64 {
+                if spawn_enemy(mut enemies, mut enemy_seq, mut rng) {
+                    spawn_timer = ENEMY_SPAWN_DELAY_I
+                } else {
+                    spawn_timer = 12i64
+                }
+            }
+
+            let s: u64 = 0
+            while s < SHOT_COUNT_U {
+                if shots[s].age >= 0i64 {
+                    let e: u64 = 0
+                    while e < ENEMY_COUNT_U {
+                        if enemies[e].hit == 0i64 {
+                            let dx_raw = shots[s].x - enemies[e].x
+                            let dy_raw = shots[s].y - enemies[e].y
+                            let dx = if dx_raw < 0i64 { -dx_raw } else { dx_raw }
+                            let dy = if dy_raw < 0i64 { -dy_raw } else { dy_raw }
+                            if dx <= ENEMY_RADIUS_I && dy <= ENEMY_RADIUS_I {
+                                shots[s].age = -1i64
+                                enemies[e].hit = ENEMY_HIT_FRAMES_I
+                                score += 100u64 + enemies[e].kind.to_u64() * 50u64
+                                if score > high_score { high_score = score }
+                                audio.play_explosion(audio_pan_x(enemies[e].x))
+                                break
+                            }
+                        }
+                        e += 1u64
+                    }
+                }
+                s += 1u64
+            }
+
+            let old_x = ship_x
+            if touching {
+                ship_x = touch_x.to_i64()
+                ship_y = touch_y.to_i64()
+            } else {
+                let ax = stick_x
+                let ay = stick_y
+                if ax >= -2000i64 && ax <= 2000i64 { ax = 0i64 }
+                if ay >= -2000i64 && ay <= 2000i64 { ay = 0i64 }
+                ship_x += ax * 9i64 / 32767i64
+                ship_y -= ay * 9i64 / 32767i64
+                if (held & horizon.BUTTON_LEFT) != 0u64 { ship_x -= 6i64 }
+                if (held & horizon.BUTTON_RIGHT) != 0u64 { ship_x += 6i64 }
+                if (held & horizon.BUTTON_UP) != 0u64 { ship_y -= 6i64 }
+                if (held & horizon.BUTTON_DOWN) != 0u64 { ship_y += 6i64 }
+            }
+            ship_x = horizon.clamp_i64(ship_x, SHIP_MIN_X_I, SHIP_MAX_X_I)
+            ship_y = horizon.clamp_i64(ship_y, SHIP_MIN_Y_I, SHIP_MAX_Y_I)
+            ship_tilt = horizon.clamp_i64((ship_x - old_x) * 6i64, -100i64, 100i64)
+
+            if touch_started {
+                if fire_shot(mut shots, ship_x, ship_y - FB_HEIGHT_I / 30i64) {
+                    audio.play_shot(audio_pan_x(ship_x))
+                }
+                fire_cd = FIRE_COOLDOWN_I
+            }
+            if (held & horizon.BUTTON_A) != 0u64 && fire_cd == 0i64 {
+                if fire_shot(mut shots, ship_x, ship_y - FB_HEIGHT_I / 30i64) {
+                    audio.play_shot(audio_pan_x(ship_x))
+                }
+                fire_cd = FIRE_COOLDOWN_I
+            }
+        } else {
+            ship_tilt = 0i64
+        }
+
+        if net_ok {
+            horizon.poll_peer(net_fd, self_id, frame, mut net_rx, mut peer)
+            horizon.send_state(
+                net_fd, net_dst, mut net_tx, self_id, frame.to_u32(),
+                ship_x, ship_y, ship_tilt, theme, score,
+            )
+            if horizon.peer_visible(peer, frame) {
+                match peer.addr {
+                    Option.Some(peer_addr) => horizon.send_state(
+                        net_fd, peer_addr, mut net_tx, self_id, frame.to_u32(),
+                        ship_x, ship_y, ship_tilt, theme, score,
+                    ),
+                    Option.None => (),
+                }
+            }
+            let k: u32 = 0u32
+            while k < 4u32 {
+                let octet: u32 = ((scan_cursor + k - 1u32) % 254u32) + 1u32
+                let target: std.sys.SocketAddr = std.sys.SocketAddr.v4(
+                    std.sys.Ipv4Addr.from_bits(scan_base | octet), horizon.WIRELESS_PORT,
+                )
+                horizon.send_state(
+                    net_fd, target, mut net_tx, self_id, frame.to_u32(),
+                    ship_x, ship_y, ship_tilt, theme, score,
+                )
+                k += 1u32
+            }
+            scan_cursor += 4u32
+            if scan_cursor > 254u32 { scan_cursor = 1u32 }
+        }
+
+        let render_flags: u64 = flags | (if touching { FLAG_TOUCH } else { 0u64 })
+        let shadow_view = shadow.slice_mut(0u64, FB_WIDTH_U * FB_HEIGHT_U)
+        render(
+            mut shadow_view,
+            shots,
+            enemies,
+            FB_WIDTH_U,
+            FB_HEIGHT_U,
+            FB_WIDTH_U,
+            frame,
+            held,
+            stick_x,
+            stick_y,
+            ship_x,
+            ship_y,
+            ship_tilt,
+            score,
+            theme,
+            render_flags,
+            speed,
+        )
+
+        let peer_live: bool = net_ok && horizon.peer_visible(peer, frame)
+        if peer_live {
+            let remote_x: i64 = horizon.clamp_i64(peer.x, SHIP_MIN_X_I, SHIP_MAX_X_I)
+            let remote_y: i64 = horizon.clamp_i64(peer.y, SHIP_MIN_Y_I, SHIP_MAX_Y_I)
+            let remote_tilt: i64 = horizon.clamp_i64(peer.tilt, -100i64, 100i64)
+            draw_ship(
+                mut shadow_view, FB_WIDTH_U, FB_WIDTH_U, FB_HEIGHT_U,
+                remote_x, remote_y, remote_tilt, frame,
+                horizon.rgba(255, 170, 90), horizon.rgba(255, 100, 60),
+            )
+        }
+
+        // High score read from (and later saved to) the SD card filesystem.
+        let hs: u64 = if FB_HEIGHT_U / 360u64 > 0u64 { FB_HEIGHT_U / 360u64 } else { 1u64 }
+        let hud_x: u64 = FB_WIDTH_U / 48u64
+        let hi_y: u64 = FB_HEIGHT_U / 16u64 + 11u64 * hs
+        let hi_off: u64 = if hs / 2u64 > 0u64 { hs / 2u64 } else { 1u64 }
+        let hi_shadow = horizon.rgba(8, 4, 18)
+        let hi_color = horizon.rgba(120, 114, 152)
+        horizon.draw_text(
+            mut shadow_view, FB_WIDTH_U, FB_WIDTH_U, FB_HEIGHT_U,
+            hud_x + hi_off, hi_y + hi_off, hs, "HI", hi_shadow,
+        )
+        horizon.draw_text(
+            mut shadow_view, FB_WIDTH_U, FB_WIDTH_U, FB_HEIGHT_U,
+            hud_x, hi_y, hs, "HI", hi_color,
+        )
+        let _ = horizon.draw_unsigned6(
+            mut shadow_view, FB_WIDTH_U, FB_WIDTH_U, FB_HEIGHT_U,
+            hud_x + horizon.text_width("HI", hs) + 3u64 * hs, hi_y, hs, high_score, hi_color,
+        )
+        let net_label: str = if net_stage == 1u8 { "NO INIT" } else if net_stage == 2u8 { "NO BIND" } else if net_stage == 3u8 { "NO CFG" } else if peer_live { "LINK P2" } else { "SEARCH" }
+        let net_label_color: u32 = if peer_live { horizon.rgba(120, 255, 170) } else { hi_color }
+        let net_label_x: u64 = FB_WIDTH_U - FB_WIDTH_U / 48u64 - horizon.text_width(net_label, hs)
+        horizon.draw_text(
+            mut shadow_view, FB_WIDTH_U, FB_WIDTH_U, FB_HEIGHT_U,
+            net_label_x + hi_off, FB_HEIGHT_U / 16u64 + hi_off, hs, net_label, hi_shadow,
+        )
+        horizon.draw_text(
+            mut shadow_view, FB_WIDTH_U, FB_WIDTH_U, FB_HEIGHT_U,
+            net_label_x, FB_HEIGHT_U / 16u64, hs, net_label, net_label_color,
+        )
+
+        presenter.render(
+            shadow_view,
+            horizon.ShaderParams {
+                time: frame.to_f32() / 60.0f32,
+                scanline: 1.0f32,
+                aberration: 1.0f32,
+                aspect: 1.7777778f32,
+            },
+        )
+
+        if (flags & FLAG_PAUSED) == 0u64 { frame += speed }
+    }
+
+    std.sys.Net.close_quiet(move net_fd)
+    if net_started { horizon.net_stop() }
+    horizon.applet_end()
+    if score > saved_high_score {
+        let _ = save_high_score(score)
+    }
+    audio.stop()
+    presenter.shutdown()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net } {
+    provide {
+        horizon.SwitchSys,
+        horizon.SwitchLibc,
+        horizon.DekoSys,
+        horizon.SwitchAudio,
+        horizon.SwitchFs,
+        horizon.SwitchNet,
+        std.Unsafe,
+    } {
+        run_game()
+    }
+}
+

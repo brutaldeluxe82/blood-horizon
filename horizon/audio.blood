@@ -1,0 +1,580 @@
+/// Software audio engine for the native Horizon target.
+///
+/// libnx `audout` supplies the 48 kHz stereo s16 hardware PCM queue; all synthesis, voice
+/// mixing, procedural synthwave music and spatial panning happen in Blood with integer math.
+namespace horizon
+
+priv const AUDIO_SAMPLE_RATE: u32 = 48000u32
+priv const AUDIO_BUFFER_FRAMES: u32 = 1024u32
+priv const AUDIO_BUFFER_BYTES: u32 = 4096u32 // 1024 frames * 2 channels * 2 bytes
+priv const AUDIO_BUFFER_COUNT: u32 = 4u32
+priv const AUDIO_BUFFER_STRUCT_BYTES: u64 = 40u64
+priv const AUDIO_VOICE_COUNT: u64 = 12u64
+
+priv const MUSIC_STEP_SAMPLES: u32 = 6000u32 // 16th note at 120 BPM, 48 kHz
+priv const MUSIC_STEP_COUNT: u32 = 32u32
+
+priv const KICK_DURATION: u32 = 9000u32
+priv const HAT_DURATION: u32 = 3600u32
+
+priv const BASS_FREQS: [u32; 32] = [
+    55u32, 110u32, 55u32, 110u32, 55u32, 110u32, 55u32, 110u32,
+    44u32, 87u32, 44u32, 87u32, 44u32, 87u32, 44u32, 87u32,
+    65u32, 130u32, 65u32, 130u32, 65u32, 130u32, 65u32, 130u32,
+    49u32, 98u32, 49u32, 98u32, 49u32, 98u32, 49u32, 98u32,
+]
+
+priv const ARP_FREQS: [u32; 32] = [
+    220u32, 261u32, 329u32, 440u32, 329u32, 261u32, 329u32, 440u32,
+    174u32, 220u32, 261u32, 349u32, 261u32, 220u32, 261u32, 349u32,
+    261u32, 329u32, 392u32, 523u32, 392u32, 329u32, 392u32, 523u32,
+    196u32, 246u32, 293u32, 392u32, 293u32, 246u32, 293u32, 392u32,
+]
+
+/// libnx `AudioOutBuffer` (40 bytes, 8-byte aligned).
+@repr(C) @derive(Copy)
+pub struct AudioOutBuffer {
+    pub next: std.ffi.MutPtr<u8>,
+    pub buffer: std.ffi.MutPtr<u8>,
+    pub buffer_size: u64,
+    pub data_size: u64,
+    pub data_offset: u64,
+}
+
+pub extern service SwitchAudio {
+    pub fn audoutInitialize() -> u32 = "audoutInitialize"
+    pub fn audoutExit() = "audoutExit"
+    pub fn audoutStartAudioOut() -> u32 = "audoutStartAudioOut"
+    pub fn audoutStopAudioOut() -> u32 = "audoutStopAudioOut"
+    pub fn audoutAppendAudioOutBuffer(buffer: std.ffi.MutPtr<AudioOutBuffer>) -> u32 = "audoutAppendAudioOutBuffer"
+    pub fn audoutGetReleasedAudioOutBuffer(
+        mut released: u64,
+        mut count: u32,
+    ) -> u32 = "audoutGetReleasedAudioOutBuffer"
+}
+
+@derive(Copy)
+priv struct Voice {
+    priv active: bool,
+    priv kind: u8,
+    priv age: u32,
+    priv duration: u32,
+    priv phase: u32,
+    priv phase_inc: i32,
+    priv phase_delta: i32,
+    priv amplitude: i32,
+    priv pan: i32,
+    priv seed: u32,
+}
+
+@derive(Copy)
+priv struct MusicState {
+    priv step: u32,
+    priv step_sample: u32,
+    priv bass_phase: u32,
+    priv bass_inc: i32,
+    priv arp_phase: u32,
+    priv arp_inc: i32,
+    priv kick_age: u32,
+    priv kick_phase: u32,
+    priv hat_age: u32,
+    priv hat_seed: u32,
+    priv hat_prev: i32,
+}
+
+pub struct AudioEngine {
+    priv active: bool,
+    priv meta: std.ffi.MutPtr<u8>,
+    priv samples: std.ffi.MutPtr<u8>,
+    priv music: MusicState,
+    priv voices: [Voice; 12],
+}
+
+priv fn Voice.none() -> Voice {
+    Voice {
+        active: false,
+        kind: 0u8,
+        age: 0u32,
+        duration: 0u32,
+        phase: 0u32,
+        phase_inc: 0i32,
+        phase_delta: 0i32,
+        amplitude: 0i32,
+        pan: 0i32,
+        seed: 0u32,
+    }
+}
+
+@overflow(wrap)
+priv fn audio_freq_inc(freq_hz: u32) -> i32 {
+    (freq_hz.to_u64() * 89478u64).to_i32()
+}
+
+@overflow(wrap)
+priv fn wave_square(phase: u32, amplitude: i32) -> i32 {
+    if (phase & 0x80000000u32) != 0u32 { amplitude } else { -amplitude }
+}
+
+@overflow(wrap)
+priv fn wave_saw(phase: u32, amplitude: i32) -> i32 {
+    let raw: i32 = (phase >> 16u32).to_i32() - 32768i32
+    (raw * amplitude) / 32768i32
+}
+
+@overflow(wrap)
+priv fn wave_triangle(phase: u32, amplitude: i32) -> i32 {
+    let p: i32 = (phase >> 16u32).to_i32()
+    let t: i32 = if p < 32768i32 {
+        p * 2i32 - 32768i32
+    } else {
+        65535i32 - (p - 32768i32) * 2i32 - 32768i32
+    }
+    (t * amplitude) / 32768i32
+}
+
+@overflow(wrap)
+priv fn noise_next(seed: u32) -> u32 {
+    seed * 1664525u32 + 1013904223u32
+}
+
+@overflow(wrap)
+priv fn scale_sample(raw: i32, gain: i32) -> i32 {
+    ((raw.to_i64() * gain.to_i64()) / 32768i64).to_i32()
+}
+
+priv fn clamp_i16(value: i64) -> i32 {
+    if value > 32767i64 {
+        32767i32
+    } else if value < -32768i64 {
+        -32768i32
+    } else {
+        value.to_i32()
+    }
+}
+
+priv fn music_begin_step(mut m: MusicState, step: u32) {
+    let idx: u64 = step.to_u64()
+    m.bass_phase = 0u32
+    m.arp_phase = 0u32
+    m.bass_inc = audio_freq_inc(BASS_FREQS[idx])
+    m.arp_inc = audio_freq_inc(ARP_FREQS[idx])
+    if (step & 3u32) == 0u32 {
+        m.kick_age = 0u32
+        m.kick_phase = 0u32
+    }
+    if (step & 1u32) == 1u32 {
+        m.hat_age = 0u32
+    }
+}
+
+priv fn MusicState.new() -> MusicState {
+    let m = MusicState {
+        step: 0u32,
+        step_sample: 0u32,
+        bass_phase: 0u32,
+        bass_inc: 0i32,
+        arp_phase: 0u32,
+        arp_inc: 0i32,
+        kick_age: KICK_DURATION,
+        kick_phase: 0u32,
+        hat_age: HAT_DURATION,
+        hat_seed: 0x13579BDFu32,
+        hat_prev: 0i32,
+    }
+    music_begin_step(mut m, 0u32)
+    m
+}
+
+@overflow(wrap)
+priv fn music_next(mut m: MusicState) -> (i32, i32) {
+    if m.step_sample >= MUSIC_STEP_SAMPLES {
+        m.step_sample = 0u32
+        m.step += 1u32
+        if m.step >= MUSIC_STEP_COUNT { m.step = 0u32 }
+        music_begin_step(mut m, m.step)
+    }
+
+    let remaining: u32 = MUSIC_STEP_SAMPLES - m.step_sample
+    let rem_i: i64 = remaining.to_i64()
+    let step_i: i64 = MUSIC_STEP_SAMPLES.to_i64()
+
+    m.bass_phase += m.bass_inc.to_u32()
+    let bass_gain: i32 = ((7600i64 * rem_i) / step_i).to_i32()
+    let bass: i32 = scale_sample(wave_saw(m.bass_phase, 32767i32), bass_gain)
+
+    m.arp_phase += m.arp_inc.to_u32()
+    let arp_gain: i32 = ((3300i64 * rem_i) / step_i).to_i32()
+    let arp: i32 = scale_sample(wave_triangle(m.arp_phase, 32767i32), arp_gain)
+    let arp_pan: i32 = if (m.step & 1u32) == 0u32 { -36i32 } else { 36i32 }
+
+    let kick: i32 = if m.kick_age < KICK_DURATION {
+        let f: u32 = 140u32 - ((95u32 * m.kick_age) / KICK_DURATION)
+        m.kick_phase += audio_freq_inc(f).to_u32()
+        let krem: i64 = (KICK_DURATION - m.kick_age).to_i64()
+        let kdur: i64 = KICK_DURATION.to_i64()
+        let kgain: i32 = ((6800i64 * krem * krem) / (kdur * kdur)).to_i32()
+        let out: i32 = scale_sample(wave_triangle(m.kick_phase, 32767i32), kgain)
+        m.kick_age += 1u32
+        out
+    } else {
+        0i32
+    }
+
+    let hat: i32 = if m.hat_age < HAT_DURATION {
+        m.hat_seed = noise_next(m.hat_seed)
+        let n: i32 = ((m.hat_seed >> 16u32) & 0xFFFFu32).to_i32() - 32768i32
+        let diff: i32 = (n - m.hat_prev) / 2i32
+        m.hat_prev = n
+        let hrem: i64 = (HAT_DURATION - m.hat_age).to_i64()
+        let hdur: i64 = HAT_DURATION.to_i64()
+        let hgain: i32 = ((1500i64 * hrem * hrem) / (hdur * hdur)).to_i32()
+        let out: i32 = scale_sample(diff, hgain)
+        m.hat_age += 1u32
+        out
+    } else {
+        m.hat_prev = 0i32
+        0i32
+    }
+
+    let left: i64 = bass.to_i64() + kick.to_i64()
+    let right: i64 = bass.to_i64() + kick.to_i64()
+    left += (arp.to_i64() * (64i64 - arp_pan.to_i64())) / 64i64
+    right += (arp.to_i64() * (64i64 + arp_pan.to_i64())) / 64i64
+    left += (hat.to_i64() * 34i64) / 64i64
+    right += (hat.to_i64() * 94i64) / 64i64
+
+    m.step_sample += 1u32
+    (left.to_i32(), right.to_i32())
+}
+
+@overflow(wrap)
+priv fn voice_next(mut v: Voice) -> i32 {
+    if !v.active { return 0i32 }
+    if v.age >= v.duration {
+        v.active = false
+        return 0i32
+    }
+    let remaining: u32 = v.duration - v.age
+    let raw: i32 = match v.kind {
+        0u8 => {
+            let sw: i32 = wave_saw(v.phase, 24000i32)
+            let sq: i32 = wave_square(v.phase, 16000i32)
+            (sw + sq) / 2i32
+        },
+        1u8 => {
+            v.seed = noise_next(v.seed)
+            let n: i32 = ((v.seed >> 16u32) & 0xFFFFu32).to_i32() - 32768i32
+            let low: i32 = wave_square(v.phase, 12000i32)
+            (n * 3i32 + low) / 4i32
+        },
+        2u8 => wave_triangle(v.phase, 32767i32),
+        3u8 => wave_triangle(v.phase, 32767i32),
+        _ => {
+            let sw: i32 = wave_saw(v.phase, 22000i32)
+            let sq: i32 = wave_square(v.phase, 14000i32)
+            (sw + sq) / 2i32
+        },
+    }
+    let gain: i64 = if v.kind == 1u8 {
+        let r: i64 = remaining.to_i64()
+        let d: i64 = v.duration.to_i64()
+        (v.amplitude.to_i64() * r * r) / (d * d)
+    } else {
+        (v.amplitude.to_i64() * remaining.to_i64()) / v.duration.to_i64()
+    }
+    let out: i32 = ((raw.to_i64() * gain) / 32768i64).to_i32()
+    v.age += 1u32
+    if v.age >= v.duration { v.active = false }
+    v.phase += v.phase_inc.to_u32()
+    v.phase_inc += v.phase_delta
+    out
+}
+
+@overflow(wrap)
+priv fn voice_spawn(
+    mut e: AudioEngine,
+    kind: u8,
+    start_inc: i32,
+    end_inc: i32,
+    duration: u32,
+    amplitude: i32,
+    pan: i32,
+) -> bool {
+    let i: u64 = 0u64
+    while i < AUDIO_VOICE_COUNT {
+        if !e.voices[i].active {
+            let delta: i32 = (end_inc - start_inc) / duration.to_i32()
+            let p: i32 = if pan < -64i32 { -64i32 } else if pan > 64i32 { 64i32 } else { pan }
+            e.voices[i] = Voice {
+                active: true,
+                kind: kind,
+                age: 0u32,
+                duration: duration,
+                phase: 0u32,
+                phase_inc: start_inc,
+                phase_delta: delta,
+                amplitude: amplitude,
+                pan: p,
+                seed: 0x9E3779B9u32 + (i.to_u32() * 2654435761u32),
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn AudioEngine.new() -> AudioEngine {
+    AudioEngine {
+        active: false,
+        meta: std.ffi.MutPtr.null<u8>(),
+        samples: std.ffi.MutPtr.null<u8>(),
+        music: MusicState.new(),
+        voices: [Voice.none(); 12],
+    }
+}
+
+pub fn AudioEngine.start(mut e: AudioEngine) -> bool needs { SwitchAudio, SwitchLibc, std.Unsafe } {
+    if e.active { return true }
+    let meta_opt = SwitchLibc.memalign(8u64, AUDIO_BUFFER_STRUCT_BYTES * AUDIO_BUFFER_COUNT.to_u64())
+    let Option.Some(meta) = meta_opt else { return false }
+    let samples_opt = SwitchLibc.memalign(
+        0x1000u64,
+        AUDIO_BUFFER_BYTES.to_u64() * AUDIO_BUFFER_COUNT.to_u64(),
+    )
+    let Option.Some(samples) = samples_opt else {
+        SwitchLibc.free(meta)
+        return false
+    }
+    e.meta = meta
+    e.samples = samples
+    let _ = SwitchLibc.memset(samples, 0i32, AUDIO_BUFFER_BYTES.to_u64() * AUDIO_BUFFER_COUNT.to_u64())
+
+    let i: u64 = 0u64
+    while i < AUDIO_BUFFER_COUNT.to_u64() {
+        let buf_ptr = std.ffi.MutPtr.from_raw<AudioOutBuffer>(
+            meta.raw() + i * AUDIO_BUFFER_STRUCT_BYTES,
+        )
+        buf_ptr.write(AudioOutBuffer {
+            next: std.ffi.MutPtr.null<u8>(),
+            buffer: std.ffi.MutPtr.from_raw<u8>(
+                samples.raw() + i * AUDIO_BUFFER_BYTES.to_u64(),
+            ),
+            buffer_size: AUDIO_BUFFER_BYTES.to_u64(),
+            data_size: AUDIO_BUFFER_BYTES.to_u64(),
+            data_offset: 0u64,
+        })
+        i += 1u64
+    }
+
+    let init_rc: u32 = SwitchAudio.audoutInitialize()
+    if init_rc != 0u32 {
+        SwitchLibc.free(samples)
+        SwitchLibc.free(meta)
+        e.meta = std.ffi.MutPtr.null<u8>()
+        e.samples = std.ffi.MutPtr.null<u8>()
+        return false
+    }
+
+    let b: u32 = 0u32
+    while b < AUDIO_BUFFER_COUNT {
+        e.fill_buffer(b)
+        b += 1u32
+    }
+
+    let start_rc: u32 = SwitchAudio.audoutStartAudioOut()
+    if start_rc != 0u32 {
+        SwitchAudio.audoutExit()
+        SwitchLibc.free(samples)
+        SwitchLibc.free(meta)
+        e.meta = std.ffi.MutPtr.null<u8>()
+        e.samples = std.ffi.MutPtr.null<u8>()
+        return false
+    }
+
+    let a: u32 = 0u32
+    while a < AUDIO_BUFFER_COUNT {
+        let buf_ptr = std.ffi.MutPtr.from_raw<AudioOutBuffer>(
+            meta.raw() + a.to_u64() * AUDIO_BUFFER_STRUCT_BYTES,
+        )
+        let append_rc: u32 = SwitchAudio.audoutAppendAudioOutBuffer(buf_ptr)
+        if append_rc != 0u32 {
+            let _ = SwitchAudio.audoutStopAudioOut()
+            SwitchAudio.audoutExit()
+            SwitchLibc.free(samples)
+            SwitchLibc.free(meta)
+            e.meta = std.ffi.MutPtr.null<u8>()
+            e.samples = std.ffi.MutPtr.null<u8>()
+            return false
+        }
+        a += 1u32
+    }
+
+    e.active = true
+    true
+}
+
+pub fn AudioEngine.pump(mut e: AudioEngine) needs { SwitchAudio, std.Unsafe } {
+    if !e.active { return }
+    let drained: u32 = 0u32
+    while drained < 8u32 {
+        let released_raw: u64 = 0u64
+        let count: u32 = 0u32
+        let rc: u32 = SwitchAudio.audoutGetReleasedAudioOutBuffer(mut released_raw, mut count)
+        if rc != 0u32 || count == 0u32 || released_raw == 0u64 { break }
+        let base: u64 = e.meta.raw()
+        let span: u64 = AUDIO_BUFFER_STRUCT_BYTES * AUDIO_BUFFER_COUNT.to_u64()
+        if released_raw >= base && released_raw < base + span {
+            let idx: u32 = ((released_raw - base) / AUDIO_BUFFER_STRUCT_BYTES).to_u32()
+            e.fill_buffer(idx)
+            let _ = SwitchAudio.audoutAppendAudioOutBuffer(
+                std.ffi.MutPtr.from_raw<AudioOutBuffer>(released_raw),
+            )
+        }
+        drained += 1u32
+    }
+}
+
+pub fn AudioEngine.stop(mut e: AudioEngine) needs { SwitchAudio, SwitchLibc } {
+    if !e.active { return }
+    let _ = SwitchAudio.audoutStopAudioOut()
+    SwitchAudio.audoutExit()
+    if !e.meta.is_null() { SwitchLibc.free(e.meta) }
+    if !e.samples.is_null() { SwitchLibc.free(e.samples) }
+    e.meta = std.ffi.MutPtr.null<u8>()
+    e.samples = std.ffi.MutPtr.null<u8>()
+    e.active = false
+}
+
+priv fn AudioEngine.fill_buffer(mut e: AudioEngine, index: u32) needs { std.Unsafe } {
+    let out: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw<u32>(
+        e.samples.raw() + index.to_u64() * AUDIO_BUFFER_BYTES.to_u64(),
+    )
+    let frame: u32 = 0u32
+    while frame < AUDIO_BUFFER_FRAMES {
+        let (ml, mr) = music_next(mut e.music)
+        let left: i64 = ml.to_i64()
+        let right: i64 = mr.to_i64()
+
+        let v: u64 = 0u64
+        while v < AUDIO_VOICE_COUNT {
+            if e.voices[v].active {
+                let s: i32 = voice_next(mut e.voices[v])
+                let pan: i64 = e.voices[v].pan.to_i64()
+                left += (s.to_i64() * (64i64 - pan)) / 64i64
+                right += (s.to_i64() * (64i64 + pan)) / 64i64
+            }
+            v += 1u64
+        }
+
+        let l: i32 = clamp_i16(left)
+        let r: i32 = clamp_i16(right)
+        let lu: u32 = (l & 0xFFFFi32).to_u32()
+        let ru: u32 = (r & 0xFFFFi32).to_u32()
+        out.write_at(frame.to_u64(), lu | (ru << 16u32))
+        frame += 1u32
+    }
+}
+
+pub fn AudioEngine.play_shot(mut e: AudioEngine, pan: i32) {
+    if !e.active { return }
+    let _ = voice_spawn(
+        mut e,
+        0u8,
+        audio_freq_inc(1500u32),
+        audio_freq_inc(260u32),
+        7200u32,
+        8500i32,
+        pan,
+    )
+}
+
+pub fn AudioEngine.play_explosion(mut e: AudioEngine, pan: i32) {
+    if !e.active { return }
+    let _ = voice_spawn(
+        mut e,
+        1u8,
+        audio_freq_inc(95u32),
+        audio_freq_inc(50u32),
+        18000u32,
+        11000i32,
+        pan,
+    )
+}
+
+pub fn AudioEngine.play_blip(mut e: AudioEngine, freq: u32, pan: i32) {
+    if !e.active { return }
+    let inc: i32 = audio_freq_inc(freq)
+    let _ = voice_spawn(mut e, 2u8, inc, inc, 4320u32, 5200i32, pan)
+}
+
+pub fn AudioEngine.play_pause(mut e: AudioEngine) {
+    if !e.active { return }
+    let _ = voice_spawn(
+        mut e,
+        3u8,
+        audio_freq_inc(440u32),
+        audio_freq_inc(660u32),
+        9600u32,
+        4800i32,
+        0i32,
+    )
+}
+
+pub fn AudioEngine.play_reset(mut e: AudioEngine) {
+    if !e.active { return }
+    let _ = voice_spawn(
+        mut e,
+        4u8,
+        audio_freq_inc(220u32),
+        audio_freq_inc(1320u32),
+        12000u32,
+        5200i32,
+        0i32,
+    )
+}
+
+test "audio synthesis helpers stay bounded and voices deactivate" {
+    assert audio_freq_inc(440u32) > 0i32
+    assert clamp_i16(40000i64) == 32767i32
+    assert clamp_i16(-40000i64) == -32768i32
+    assert clamp_i16(1234i64) == 1234i32
+    assert noise_next(1u32) != 1u32
+
+    let v = Voice {
+        active: true,
+        kind: 0u8,
+        age: 0u32,
+        duration: 8u32,
+        phase: 0u32,
+        phase_inc: audio_freq_inc(440u32),
+        phase_delta: 0i32,
+        amplitude: 5000i32,
+        pan: 0i32,
+        seed: 7u32,
+    }
+    let first: i32 = voice_next(mut v)
+    assert first >= -5000i32 && first <= 5000i32
+    let i: u32 = 1u32
+    while i < 8u32 {
+        let s: i32 = voice_next(mut v)
+        assert s >= -5000i32 && s <= 5000i32
+        i += 1u32
+    }
+    assert !v.active
+}
+
+test "music synth produces bounded stereo samples" {
+    let m = MusicState.new()
+    let frames: u32 = 2048u32
+    let nonzero: bool = false
+    let i: u32 = 0u32
+    while i < frames {
+        let (l, r) = music_next(mut m)
+        assert l >= -32768i32 && l <= 32767i32
+        assert r >= -32768i32 && r <= 32767i32
+        if l != 0i32 || r != 0i32 { nonzero = true }
+        i += 1u32
+    }
+    assert nonzero
+}

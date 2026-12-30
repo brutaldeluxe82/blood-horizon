@@ -1,0 +1,56 @@
+/// Horizon filesystem helpers: libnx RomFS mount/unmount, SD-card commits, and small
+/// persistent saves read/written through `std.sys.Fs` (newlib's libnx devoptab).
+namespace horizon
+
+pub extern service SwitchFs {
+    pub fn romfsMountSelf(name: std.ffi.CStr) -> u32 = "romfsMountSelf"
+    pub fn romfsUnmount(name: std.ffi.CStr) -> u32 = "romfsUnmount"
+    pub fn fsdevCommitDevice(name: std.ffi.CStr) -> u32 = "fsdevCommitDevice"
+}
+
+/// Mounts the NRO's embedded RomFS as `romfs:/`.
+pub fn mount_romfs() -> bool needs { SwitchFs } {
+    SwitchFs.romfsMountSelf(c"romfs") == 0u32
+}
+
+pub fn unmount_romfs() needs { SwitchFs } {
+    let _ = SwitchFs.romfsUnmount(c"romfs")
+}
+
+/// Flushes the mounted SD-card filesystem after a save write.
+pub fn commit_sdmc() -> bool needs { SwitchFs } {
+    SwitchFs.fsdevCommitDevice(c"sdmc") == 0u32
+}
+
+/// Reads a file from `romfs:/` (the NRO must be mounted first).
+pub fn read_romfs(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? return Option.None
+    Option.Some { value: data }
+}
+
+/// Decodes a little-endian eight-byte u64 record; shorter or missing data reads zero.
+pub fn decode_u64_le(data: [u8]) -> u64 {
+    if data.len() < 8u64 { 0u64 } else { std.bytes.load_u64_le(data, 0u64) }
+}
+
+/// Loads a little-endian u64 save file, returning zero when missing or unreadable.
+pub fn read_save_u64(file: str) -> u64 needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(file) ?? return 0u64
+    decode_u64_le(data.view_of())
+}
+
+/// Writes `value` as an eight-byte little-endian record to `file`, creating `dir` first,
+/// then commits the SD card so the save survives power-off.
+pub fn write_save_u64(dir: str, file: str, value: u64) -> bool needs { std.sys.Fs, SwitchFs } {
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let data: Vec<u8> = []
+    data.push_u64_le(value)
+    std.sys.Fs.write(file, data) ?? return false
+    commit_sdmc()
+}
+
+test "u64 save record decodes little-endian and rejects short data" {
+    assert decode_u64_le([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == 1u64
+    assert decode_u64_le([0x34u8, 0x12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == 0x1234u64
+    assert decode_u64_le([1u8, 2u8, 3u8]) == 0u64
+}

@@ -1,0 +1,4 @@
+*.nro
+build/
+examples/*/romfs/shaders/
+.blood/

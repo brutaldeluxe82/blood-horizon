@@ -1,0 +1,13 @@
+/// Blood demo game for the native Horizon target.
+/// Game logic, palettes, ship/enemy rasterisers and HUD live here; the horizon library
+/// provides deko3d presentation, input, drawing primitives, audio, saves and LAN peers.
+Package {
+    name: "switchhello"
+    version: "0.1.0"
+    src: "."
+    entry: "switchhello.main"
+    deps: [
+        Dep { name: "horizon", source: .Path { path: "../../horizon" }, allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}
